@@ -65,6 +65,7 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
+import { config } from '@cyanheads/mcp-ts-core/config';
 import {
   JsonRpcErrorCode,
   McpError,
@@ -132,6 +133,17 @@ import type {
   RouteMetadata,
   SearchResultEntry,
 } from './types.js';
+
+/**
+ * Identifies the server on every outbound EIA request. EIA's edge returns HTTP
+ * 403 HTML to Node's default user agent (`node`), while accepting an explicit
+ * client identifier with the same API key. Read lazily through `config.pkg` so
+ * importing this module does not trigger `parseConfig()` before startup sets
+ * `CANVAS_PROVIDER_TYPE`.
+ */
+function eiaUserAgent(): string {
+  return `eia-energy-mcp-server/${config.pkg.version} (+https://github.com/cyanheads/eia-energy-mcp-server)`;
+}
 
 /**
  * EIA's hard per-request row ceiling. Requesting more is not an error — the API
@@ -905,7 +917,10 @@ class EiaApiService {
     let text: string;
     try {
       const signal = AbortSignal.any([retrySignal, attempt.signal]);
-      response = await fetch(url, { signal });
+      response = await fetch(url, {
+        headers: { 'User-Agent': eiaUserAgent() },
+        signal,
+      });
       text = await response.text();
     } catch (err) {
       // A caller's abort stays a cancellation, and an expired deadline is

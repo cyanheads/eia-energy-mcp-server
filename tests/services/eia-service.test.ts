@@ -7084,3 +7084,215 @@ describe('EiaApiService.search — legacy APIv1 series IDs (#79)', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 });
+
+// ------------------------------------------------------------------
+// #125 — EIA's edge returns HTTP 403 HTML to Node's default user agent while
+// returning 200 JSON to an explicit client User-Agent with the same API key.
+// ------------------------------------------------------------------
+
+describe('outbound User-Agent header (#125)', () => {
+  const AKAMAI_403_HTML =
+    '<HTML><HEAD>\n<TITLE>Access Denied</TITLE>\n</HEAD><BODY>\n<H1>Access Denied</H1>\n \nYou don\'t have permission to access "http&#58;&#47;&#47;api&#45;a&#46;eia&#46;gov&#47;v2&#47;&#63;" on this server.<P>\nReference&#32;&#35;18&#46;deadbeef&#46;1797790000&#46;1a2b3c4\n</BODY></HTML>';
+
+  beforeEach(() => {
+    vi.stubEnv('EIA_API_KEY', API_KEY);
+    _resetServerConfig();
+    _resetEiaApiService();
+    _resetRouteCache();
+    initEiaApiService();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    _resetEiaApiService();
+    _resetRouteCache();
+    _resetServerConfig();
+  });
+
+  it('sends an identifying User-Agent with the package version on browse, describe, query, and seriesid requests', async () => {
+    const pkg = (await import('../../package.json', { with: { type: 'json' } })).default as {
+      version: string;
+    };
+    const expectedUa = `eia-energy-mcp-server/${pkg.version} (+https://github.com/cyanheads/eia-energy-mcp-server)`;
+    const seenHeaders: Array<{ path: string; userAgent: string | null }> = [];
+
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const path = url.pathname.replace(/^\/v2\/?/, '').replace(/\/$/, '');
+      const userAgent = new Headers(init?.headers).get('user-agent');
+      seenHeaders.push({ path, userAgent });
+
+      // Mirror EIA's edge: reject requests lacking the identifying User-Agent with 403 HTML.
+      if (userAgent !== expectedUa) {
+        return new Response(AKAMAI_403_HTML, {
+          status: 403,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+
+      if (path === '') {
+        return httpResponse({
+          body: {
+            response: {
+              routes: [
+                {
+                  id: 'electricity',
+                  name: 'Electricity',
+                  description: 'EIA electricity survey data',
+                },
+              ],
+            },
+          },
+        });
+      }
+      if (path === 'electricity') {
+        return httpResponse({
+          body: {
+            response: {
+              id: 'electricity',
+              name: 'Electricity',
+              routes: [{ id: 'retail-sales', name: 'Electricity Sales to Ultimate Customers' }],
+            },
+          },
+        });
+      }
+      if (path === LEAF) {
+        return httpResponse({
+          body: {
+            response: {
+              id: 'retail-sales',
+              name: 'Electricity Sales to Ultimate Customers',
+              facets: [{ id: 'stateid', description: 'State' }],
+              frequency: [{ id: 'monthly', description: 'Monthly', query: 'M', format: 'YYYY-MM' }],
+              data: { price: { alias: 'Average retail price', units: 'cents per kilowatt-hour' } },
+              defaultFrequency: 'monthly',
+              defaultDateFormat: 'YYYY-MM',
+              startPeriod: '2001-01',
+              endPeriod: '2026-09',
+            },
+          },
+        });
+      }
+      if (path === `${LEAF}/facet/stateid`) {
+        return httpResponse({
+          body: {
+            response: { totalFacets: 1, facets: [{ id: 'TX', name: 'Texas' }] },
+          },
+        });
+      }
+      if (path === `${LEAF}/data`) {
+        return httpResponse({
+          body: {
+            response: {
+              total: '1',
+              frequency: 'monthly',
+              dateFormat: 'YYYY-MM',
+              data: [{ period: '2026-09', stateid: 'TX', price: '14.94' }],
+            },
+          },
+        });
+      }
+      if (path === 'seriesid/PET.RWTC.W') {
+        return httpResponse({
+          body: {
+            response: {
+              total: 1,
+              dateFormat: 'YYYY-MM-DD',
+              frequency: 'weekly',
+              data: [
+                {
+                  period: '2026-12-11',
+                  duoarea: 'YCUOK',
+                  product: 'EPCWTI',
+                  process: 'PF4',
+                  series: 'RWTC',
+                  value: '70.02',
+                },
+              ],
+            },
+            request: {
+              route: 'petroleum/pri/spt',
+              params: {
+                frequency: 'weekly',
+                data: ['value'],
+                facets: { series: ['RWTC'] },
+              },
+            },
+          },
+        });
+      }
+      return httpResponse({ status: 404, body: { error: 'Not found.' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const browseResult = await runToolContract(browseRoutesTool, {});
+    expect(browseResult.isError).not.toBe(true);
+    expect(browseResult.structuredContent).toMatchObject({
+      path: '',
+      children: [{ id: 'electricity', route: 'electricity', isLeaf: false }],
+    });
+
+    const describeResult = await runToolContract(describeRouteTool, { route: LEAF });
+    expect(describeResult.isError).not.toBe(true);
+    expect(describeResult.structuredContent).toMatchObject({
+      route: LEAF,
+      facets: [{ id: 'stateid', values: [{ id: 'TX', name: 'Texas' }] }],
+    });
+
+    const queryResult = await runToolContract(queryRouteTool, {
+      route: LEAF,
+      filters: { stateid: 'TX' },
+      columns: ['price'],
+    });
+    expect(queryResult.isError).not.toBe(true);
+    expect(queryResult.structuredContent).toMatchObject({
+      route: LEAF,
+      total: 1,
+      returned_count: 1,
+    });
+
+    const searchResult = await runToolContract(searchRoutesTool, { query: 'PET.RWTC.W' });
+    expect(searchResult.isError).not.toBe(true);
+    expect(searchResult.structuredContent).toMatchObject({
+      results: [{ route: 'petroleum/pri/spt', score: 0 }],
+    });
+
+    const paths = seenHeaders.map((h) => h.path);
+    expect(paths).toContain('');
+    expect(paths).toContain(LEAF);
+    expect(paths).toContain(`${LEAF}/facet/stateid`);
+    expect(paths).toContain(`${LEAF}/data`);
+    expect(paths).toContain('seriesid/PET.RWTC.W');
+    for (const entry of seenHeaders) {
+      expect(entry.userAgent, `User-Agent on ${entry.path}`).toBe(expectedUa);
+    }
+  });
+
+  it('still fails non-retryably with -32005 when EIA returns HTTP 403 even with the User-Agent header', async () => {
+    seedRouteCache();
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(AKAMAI_403_HTML, {
+          status: 403,
+          headers: { 'content-type': 'text/html' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await runToolContract(queryRouteTool, {
+      route: LEAF,
+      columns: ['price'],
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.Forbidden,
+        message: 'EIA API returned HTTP 403.',
+        data: { status: 403 },
+      },
+    });
+    // Non-retryable 403 stops on the first attempt.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
