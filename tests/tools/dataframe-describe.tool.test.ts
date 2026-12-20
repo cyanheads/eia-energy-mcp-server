@@ -82,6 +82,7 @@ describe('dataframeDescribeTool', () => {
     expect(df.max_rows).toBe(100);
     expect(df.column_schema).toHaveLength(2);
     expect(df.column_schema[0]?.nullable).toBe(true);
+    expect(df.column_schema[0]?.type).toBe('VARCHAR');
   });
 
   describe('format()', () => {

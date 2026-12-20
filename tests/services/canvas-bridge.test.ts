@@ -115,7 +115,6 @@ function storedMeta(tableName: string, createdAt = new Date().toISOString()): Da
     rowCount: 5,
     truncated: false,
     maxRows: undefined,
-    columnSchema: [{ name: 'value', type: 'VARCHAR', nullable: true }],
   };
 }
 
@@ -321,7 +320,7 @@ describe('CanvasBridge', () => {
       // The appender reads row[col.name], so the row keys must match the schema.
       expect(Object.keys(rows[0] ?? {})).toContain('revenue_units');
       expect(rows[0]?.revenue_units).toBe('million dollars');
-      // Stored metadata advertises the sanitized names via eia_dataframe_describe.
+      // The registration receipt uses the same sanitized names as the staged table.
       expect(result.status === 'registered' && result.columnSchema.map((c) => c.name)).toContain(
         'revenue_units',
       );
@@ -615,12 +614,17 @@ describe('CanvasBridge', () => {
     });
 
     /**
-     * Every reason the bridge rewrites, beside each hint mcp-ts-core 0.13.22
-     * puts on it (register_as_clash carries none). Several are derived from the
+     * Every reason the bridge rewrites, beside the framework hints.
+     * Several are derived from the
      * engine's error class, so the framework's hint leads and the declared
      * recovery follows it with what only this server knows.
      */
     it.each([
+      [
+        'register_as_clash',
+        JsonRpcErrorCode.ValidationError,
+        "A table or view with this name is already staged on the canvas. Use another name for the result, or query the staged one if it holds what you need — list what is staged with this server's dataframe-describe tool.",
+      ],
       [
         'missing_table',
         JsonRpcErrorCode.NotFound,
@@ -810,6 +814,25 @@ describe('CanvasBridge', () => {
    * framework's (real-canvas coverage in canvas-execution.tool.test.ts).
    */
   describe('shared canvas', () => {
+    it('cancels a queued waiter immediately and releases the next after failure', async () => {
+      const { mockCanvas, mockInstance } = makeMockCanvas();
+      const bridge = new CanvasBridge(mockCanvas as never);
+      const ctx = createMockContext();
+      const controller = new AbortController();
+      const blocked = Promise.withResolvers<boolean>();
+      mockInstance.drop.mockReturnValueOnce(blocked.promise);
+      const first = bridge.drop(ctx, 'busy');
+      const cancelled = bridge.describe(createMockContext({ signal: controller.signal }));
+      const next = bridge.describe(ctx);
+      controller.abort();
+      await expect(cancelled).rejects.toBe(controller.signal.reason);
+      expect(mockCanvas.acquireShared).toHaveBeenCalledTimes(1);
+      blocked.reject(new Error('drop failed'));
+      await expect(first).resolves.toEqual({ status: 'failed', message: 'drop failed' });
+      await expect(next).resolves.toEqual([]);
+      expect(mockCanvas.acquireShared).toHaveBeenCalledTimes(2);
+    });
+
     it('acquires through acquireShared under eia-canvas-id on every path', async () => {
       const { mockCanvas, mockInstance } = makeMockCanvas();
       mockInstance.registerTable.mockResolvedValue({ tableName: 'df_ONE', rowCount: 1 });

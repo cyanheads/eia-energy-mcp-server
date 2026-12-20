@@ -4,7 +4,7 @@
  * @module tests/tools/dataframe-describe-extra.tool.test
  */
 
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { dataframeDescribeTool } from '@/mcp-server/tools/definitions/dataframe-describe.tool.js';
 import * as canvasBridge from '@/services/canvas-bridge/canvas-bridge.js';
@@ -81,6 +81,23 @@ describe('dataframeDescribeTool — additional coverage', () => {
       truncated: false,
       maxRows: undefined,
       columnSchema: [],
+    });
+
+    it('lists all dataframes for an empty name and shows a complete suffix without a cap', async () => {
+      mockDescribe.mockResolvedValue([{ ...staged('df_END'), queryParams: { offset: 20 } }]);
+      const result = await runToolContract(dataframeDescribeTool, { name: '' });
+      expect(result.structuredContent).toMatchObject({
+        dataframes: [{ name: 'df_END', truncated: false }],
+      });
+      expect(result.structuredContent).not.toHaveProperty('requested_name');
+      expect(JSON.stringify(result.content)).toContain('Rows: 5');
+      expect(JSON.stringify(result.content)).not.toContain('truncated');
+    });
+
+    it('keeps a whitespace-only name as a literal lookup', async () => {
+      mockDescribe.mockResolvedValue([staged('df_REAL')]);
+      const result = await runToolContract(dataframeDescribeTool, { name: '  ' });
+      expect(result.structuredContent).toMatchObject({ requested_name: '  ', found: false });
     });
 
     it('reports found=false and the handles that are staged', async () => {

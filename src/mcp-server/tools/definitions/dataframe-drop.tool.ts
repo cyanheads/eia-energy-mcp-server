@@ -46,7 +46,7 @@ export const dataframeDropTool = tool('eia_dataframe_drop', {
   ],
 
   input: z.object({
-    name: z.string().min(1).describe('df_<id> handle to drop.'),
+    name: z.string().min(1).describe('df_<id> handle or register_as name to drop.'),
   }),
 
   output: z.object({

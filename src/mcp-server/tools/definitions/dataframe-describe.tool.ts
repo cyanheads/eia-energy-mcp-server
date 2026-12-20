@@ -1,6 +1,6 @@
 /**
  * @fileoverview Tool definition for eia_dataframe_describe. Lists canvas
- * dataframes materialized by eia_query_route's opt-in staging path with
+ * dataframes staged by eia_query_route or eia_dataframe_query with
  * provenance, expiry, row count, and column schema. Reconciles stored provenance against the canvas's
  * live tables before responding so the list is always current, and reports a
  * name that does not resolve as a miss against the staged set rather than as an
@@ -15,7 +15,7 @@ import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 export const dataframeDescribeTool = tool('eia_dataframe_describe', {
   title: 'Describe EIA Dataframes',
   description:
-    'List canvas dataframes (df_<id>) materialized by eia_query_route calls that passed stage: true, with provenance, expiry, row count, and column schema. Nothing is staged until such a call runs, so an empty list on a fresh session means no query has staged yet, not that staging failed. Drops entries for dataframes the canvas no longer holds before responding, so the list is always current. Pass a specific name to inspect one dataframe; omit to list all active dataframes for this tenant. A name that is not staged comes back as found=false alongside the handles that are, never as an empty list. Listing is not use: only an eia_dataframe_query statement naming a dataframe extends its expiry, so a dataframe polled with this tool and never queried still lapses on schedule.',
+    'List dataframes staged by eia_query_route (stage: true) or eia_dataframe_query (register_as), with provenance, expiry, row count, and live DuckDB column types. Pass a name to inspect one dataframe or omit it to list all active dataframes for this tenant. A missing name returns found=false alongside the active names. Listing removes stale entries without extending expiry. Only an eia_dataframe_query statement referencing a dataframe extends its expiry.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   errors: [
@@ -33,7 +33,7 @@ export const dataframeDescribeTool = tool('eia_dataframe_describe', {
       .string()
       .optional()
       .describe(
-        'df_<id> handle to describe a single dataframe. Omit to list all active dataframes.',
+        'df_<id> handle or register_as name. Omit or pass "" to list all active dataframes.',
       ),
   }),
 
@@ -51,13 +51,13 @@ export const dataframeDescribeTool = tool('eia_dataframe_describe', {
     active_names: z
       .array(z.string())
       .describe(
-        'Every df_<id> handle staged for this tenant, regardless of the requested scope. On a miss these are the handles that are still usable.',
+        'Every staged handle and register_as name for this tenant, regardless of the requested scope. On a miss these are the names that are still usable.',
       ),
     dataframes: z
       .array(
         z
           .object({
-            name: z.string().describe('Canvas table name (df_<id>).'),
+            name: z.string().describe('Canvas table name (df_<id> or register_as).'),
             source_tool: z.string().describe('Tool that produced this dataframe.'),
             query_params: z
               .record(z.string(), z.unknown())
@@ -72,7 +72,9 @@ export const dataframeDescribeTool = tool('eia_dataframe_describe', {
             row_count: z.number().describe('Rows materialized in the dataframe.'),
             truncated: z
               .boolean()
-              .describe('True when the EIA upstream had more rows than were registered.'),
+              .describe(
+                'True when staging stopped before the last matching row. Rows before the requested offset do not count.',
+              ),
             max_rows: z
               .number()
               .optional()
@@ -82,12 +84,16 @@ export const dataframeDescribeTool = tool('eia_dataframe_describe', {
                 z
                   .object({
                     name: z.string().describe('Column name.'),
-                    type: z.string().describe('DuckDB column type (VARCHAR for EIA data values).'),
+                    type: z
+                      .string()
+                      .describe('DuckDB column type, including decimal precision and scale.'),
                     nullable: z.boolean().describe('Whether the column permits NULL.'),
                   })
                   .describe('A column in the dataframe schema.'),
               )
-              .describe('Column schema (all EIA data columns are VARCHAR and nullable).'),
+              .describe(
+                'Live columns in table order. Route data values are nullable VARCHAR. Tables created with register_as retain their SQL types.',
+              ),
           })
           .describe('A canvas dataframe entry.'),
       )
@@ -106,11 +112,10 @@ export const dataframeDescribeTool = tool('eia_dataframe_describe', {
     // distinguishes "that handle is not staged" from "nothing is staged", and
     // it is what a caller who mistyped a handle needs back.
     const entries = await bridge.describe(ctx);
-    const scoped =
-      input.name === undefined ? entries : entries.filter((e) => e.tableName === input.name);
+    const scoped = input.name ? entries.filter((e) => e.tableName === input.name) : entries;
 
     return {
-      ...(input.name !== undefined && {
+      ...(input.name && {
         requested_name: input.name,
         found: scoped.length > 0,
       }),
@@ -123,10 +128,10 @@ export const dataframeDescribeTool = tool('eia_dataframe_describe', {
         expires_at: meta.expiresAt,
         row_count: meta.rowCount,
         truncated: meta.truncated,
-        max_rows: meta.maxRows,
+        ...(meta.maxRows !== undefined && { max_rows: meta.maxRows }),
         column_schema: meta.columnSchema.map((c) => ({
           name: c.name,
-          type: c.type,
+          type: c.engineType ?? c.type,
           nullable: c.nullable ?? true,
         })),
       })),

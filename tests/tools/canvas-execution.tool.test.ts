@@ -142,6 +142,22 @@ async function withCanvas(
   }
 }
 
+it('discloses an empty register_as and rejects a literal space', DUCKDB_TIMEOUT, () =>
+  withCanvas(async () => {
+    const sql = 'SELECT 1 AS x';
+    const result = await runToolContract(dataframeQueryTool, { sql, register_as: '' });
+    expect(result.structuredContent).toMatchObject({
+      rows: [{ x: 1 }],
+      notice: expect.stringContaining('no dataframe was registered'),
+    });
+    expect(JSON.stringify(result.content)).toContain('no dataframe was registered');
+    const invalid = await runToolContract(dataframeQueryTool, { sql, register_as: ' ' });
+    expect(invalid.structuredContent).toMatchObject({
+      error: { data: { reason: 'identifier_shape' } },
+    });
+  }),
+);
+
 it('preserves an execution-time conversion error and succeeds after TRY_CAST', DUCKDB_TIMEOUT, () =>
   withCanvas(async () => {
     const failure = await runToolContract(dataframeQueryTool, {
@@ -182,7 +198,7 @@ const afterFrameworkHint = (declared: string) =>
   );
 
 it(
-  'puts the declared recovery after the framework hint on real gate refusals, and alone where the framework gives none',
+  'puts the declared recovery after the framework hint on real gate refusals and name clashes',
   DUCKDB_TIMEOUT,
   () =>
     withCanvas(async () => {
@@ -204,12 +220,12 @@ it(
         });
       }
 
-      // The framework puts no hint on a register_as clash, so the declared one stands alone.
       await expect(run({ sql: 'SELECT 2 AS value', register_as: 'df_GATE' })).rejects.toMatchObject(
         {
+          code: JsonRpcErrorCode.ValidationError,
           data: {
             reason: 'register_as_clash',
-            recovery: { hint: declaredRecovery('register_as_clash') },
+            recovery: { hint: afterFrameworkHint(declaredRecovery('register_as_clash')) },
           },
         },
       );
@@ -700,6 +716,101 @@ describe('one canvas per tenant under concurrent calls (#109)', DUCKDB_TIMEOUT, 
 
   const drop = (ctx: SharedCtx, name: string) =>
     dataframeDropTool.handler(dataframeDropTool.input.parse({ name }), ctx);
+
+  function pauseDelete(ctx: SharedCtx) {
+    const deleting = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const remove = ctx.state.delete.bind(ctx.state);
+    vi.spyOn(ctx.state, 'delete').mockImplementationOnce(async (key) => {
+      deleting.resolve();
+      await resume.promise;
+      return remove(key);
+    });
+    return { started: deleting.promise, resume: resume.resolve };
+  }
+
+  it.each(['drop', 'reconcile'])('keeps replacement provenance across a paused %s', (operation) =>
+    withCanvas(async ({ canvas }) => {
+      const ctx = sharedCtx();
+      await stageAs(ctx, 'reused', 1);
+      if (operation === 'reconcile') {
+        const instance = await canvas.acquireShared(ctx, { stateKey: 'eia-canvas-id' });
+        await instance.drop('reused');
+      }
+      const deletion = pauseDelete(ctx);
+      const pending = operation === 'drop' ? drop(ctx, 'reused') : activeNames(ctx);
+      await deletion.started;
+      const acquire = vi.spyOn(canvas, 'acquireShared');
+      const replacement = stageAs(ctx, 'reused', 2);
+      const route = stage(ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect.soft(acquire).not.toHaveBeenCalled();
+      deletion.resume();
+      await Promise.all([pending, replacement, route]);
+      const entry = await dataframeDescribeTool.handler({ name: 'reused' }, ctx);
+      expect(entry).toMatchObject({
+        found: true,
+        dataframes: [{ query_params: { sql: 'SELECT 2 AS v' } }],
+      });
+      const read = await dataframeQueryTool.handler(
+        dataframeQueryTool.input.parse({ sql: 'SELECT v FROM reused' }),
+        ctx,
+      );
+      expect(read.rows).toEqual([{ v: 2 }]);
+    }),
+  );
+
+  it('reports exact SQL types for a zero-row result on both surfaces', () =>
+    withCanvas(async () => {
+      const ctx = sharedCtx();
+      const sql = 'SELECT 1::DOUBLE AS mw, 2::DECIMAL(10,3) AS amt WHERE FALSE';
+      await dataframeQueryTool.handler(
+        dataframeQueryTool.input.parse({ sql, register_as: 'typed' }),
+        ctx,
+      );
+      // Each contract call gets fresh state. Share the registration's state for this read.
+      const result = await runToolContract(
+        { ...dataframeDescribeTool, handler: (input) => dataframeDescribeTool.handler(input, ctx) },
+        { name: 'typed' },
+      );
+      expect(result.structuredContent).toMatchObject({
+        dataframes: [
+          {
+            row_count: 0,
+            column_schema: [
+              { name: 'mw', type: 'DOUBLE', nullable: true },
+              { name: 'amt', type: 'DECIMAL(10,3)', nullable: true },
+            ],
+          },
+        ],
+      });
+      expect(result.content).toEqual([
+        {
+          type: 'text',
+          text: expect.stringContaining(
+            'mw:DOUBLE(nullable=true), amt:DECIMAL(10,3)(nullable=true)',
+          ),
+        },
+      ]);
+    }));
+
+  it('runs plain SELECTs and another tenant’s writes while a delete is pending', () =>
+    withCanvas(async () => {
+      const ctx = sharedCtx();
+      const other = sharedCtx({ tenantId: 'other' });
+      await stageAs(ctx, 'kept', 1);
+      const deletion = pauseDelete(ctx);
+      const pending = drop(ctx, 'absent');
+      await deletion.started;
+      try {
+        expect(await countRows(ctx, 'kept')).toBe(1);
+        await stageAs(other, 'independent', 2);
+        expect(await activeNames(other)).toEqual(['independent']);
+      } finally {
+        deletion.resume();
+        await pending;
+      }
+    }));
 
   it('five concurrent stagings on a cold tenant share one canvas, every table listed and queryable', () =>
     withCanvas(async ({ canvas }) => {

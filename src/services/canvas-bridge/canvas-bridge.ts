@@ -27,6 +27,7 @@ import {
   type CanvasInstance,
   type ColumnSchema,
   type DataCanvas,
+  type DescribedColumn,
   inferSchemaFromRows,
   type QueryResult,
   SQL_GATE_REASONS,
@@ -36,12 +37,10 @@ import { idGenerator } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 
 /**
- * Per-table provenance persisted in ctx.state. Expiry is deliberately absent:
- * the canvas owns the sliding per-table TTL and reports the current value on
- * `describe`, so a stored copy would go stale the moment a query slid it.
+ * Per-table provenance persisted in ctx.state. The canvas owns the schema and
+ * sliding expiry and reports both in the same listing.
  */
 export interface DataframeMeta {
-  columnSchema: ColumnSchema[];
   createdAt: string;
   maxRows: number | undefined;
   queryParams: Record<string, unknown>;
@@ -51,8 +50,9 @@ export interface DataframeMeta {
   truncated: boolean;
 }
 
-/** Stored provenance joined with the canvas's live per-table expiry. */
+/** Stored provenance joined with the canvas's live columns and expiry. */
 export interface DataframeEntry extends DataframeMeta {
+  columnSchema: DescribedColumn[];
   /**
    * ISO 8601 expiry reported by the canvas for this table's sliding TTL.
    * Undefined when the table carries no independent expiry and follows the
@@ -89,9 +89,7 @@ export type RegisterDataframeOutcome =
  * name, or could not reach the canvas — provenance is left as it was.
  */
 export type DropDataframeOutcome =
-  | { status: 'dropped' }
-  | { status: 'absent' }
-  | { status: 'failed'; message: string };
+  { status: 'dropped' } | { status: 'absent' } | { status: 'failed'; message: string };
 
 export interface RegisterDataframeOptions {
   maxRows?: number;
@@ -237,7 +235,45 @@ function assertSelectableTableName(ctx: Context, name: string): void {
 }
 
 export class CanvasBridge {
+  private readonly provenanceQueues = new Map<Context['tenantId'], Set<() => void>>();
+
   constructor(private readonly canvas: DataCanvas) {}
+
+  /**
+   * Shared acquisition serializes minting only. Hold the tenant's turn through
+   * the final state write so a stale delete cannot erase a reused name.
+   */
+  private async lockProvenance({ tenantId, signal }: Context): Promise<Disposable> {
+    signal.throwIfAborted();
+    const waiting = this.provenanceQueues.get(tenantId);
+    const queue = waiting ?? new Set<() => void>();
+    if (waiting) {
+      const turn = Promise.withResolvers<void>();
+      const cancel = () => {
+        if (queue.delete(turn.resolve)) turn.reject(signal.reason);
+      };
+      queue.add(turn.resolve);
+      signal.addEventListener('abort', cancel, { once: true });
+      try {
+        await turn.promise;
+      } finally {
+        signal.removeEventListener('abort', cancel);
+      }
+    } else {
+      this.provenanceQueues.set(tenantId, queue);
+    }
+    return {
+      [Symbol.dispose]: () => {
+        const next = queue.values().next();
+        if (next.done) {
+          this.provenanceQueues.delete(tenantId);
+        } else {
+          queue.delete(next.value);
+          next.value();
+        }
+      },
+    };
+  }
 
   /**
    * Stage `options.rows` as a new df_<id> table. A canvas failure comes back as
@@ -255,6 +291,7 @@ export class CanvasBridge {
       return { status: 'skipped' };
     }
 
+    using _turn = await this.lockProvenance(ctx);
     let attempt: { instance: CanvasInstance; tableName: string } | undefined;
     try {
       const instance = await this.acquireSharedCanvas(ctx);
@@ -286,7 +323,6 @@ export class CanvasBridge {
         rowCount: result.rowCount,
         truncated: options.truncated ?? false,
         maxRows: options.maxRows,
-        columnSchema: schema,
       };
       await ctx.state.set(`${META_PREFIX}${result.tableName}`, meta);
 
@@ -326,6 +362,7 @@ export class CanvasBridge {
    * canvas's current expiry.
    */
   async describe(ctx: Context): Promise<DataframeEntry[]> {
+    using _turn = await this.lockProvenance(ctx);
     const instance = await this.acquireSharedCanvas(ctx);
     const entries = await this.reconcile(ctx, instance);
     return entries.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -335,8 +372,9 @@ export class CanvasBridge {
     ctx: Context,
     sql: string,
     options: BridgeQueryOptions = {},
-  ): Promise<{ result: QueryResult; meta?: DataframeEntry }> {
+  ): Promise<{ result: QueryResult; meta?: { tableName: string; expiresAt: string } }> {
     if (options.registerAs !== undefined) assertSelectableTableName(ctx, options.registerAs);
+    using _turn = options.registerAs === undefined ? undefined : await this.lockProvenance(ctx);
     const instance = await this.acquireSharedCanvas(ctx);
     const ttlMs = getServerConfig().datasetTtlSeconds * 1000;
     // Only the register_as branch writes provenance; a plain SELECT skips the
@@ -368,15 +406,13 @@ export class CanvasBridge {
       rowCount: result.rowCount,
       truncated: false,
       maxRows: undefined,
-      columnSchema: result.columns.map((name) => ({
-        name,
-        type: 'VARCHAR',
-        nullable: true,
-      })),
     };
     await ctx.state.set(`${META_PREFIX}${result.tableName}`, meta);
 
-    return { result, meta: { ...meta, expiresAt: new Date(now + ttlMs).toISOString() } };
+    return {
+      result,
+      meta: { tableName: result.tableName, expiresAt: new Date(now + ttlMs).toISOString() },
+    };
   }
 
   /**
@@ -387,6 +423,7 @@ export class CanvasBridge {
    * provenance exactly as they were, reported as `failed`.
    */
   async drop(ctx: Context, tableName: string): Promise<DropDataframeOutcome> {
+    using _turn = await this.lockProvenance(ctx);
     let dropped: boolean;
     try {
       const instance = await this.acquireSharedCanvas(ctx);
@@ -419,20 +456,19 @@ export class CanvasBridge {
   private async reconcile(ctx: Context, instance: CanvasInstance): Promise<DataframeEntry[]> {
     const stored: Array<{ key: string; meta: DataframeMeta }> = [];
     for await (const entry of this.iterateMeta(ctx)) stored.push(entry);
-    const expiryByTable = new Map(
-      (await instance.describe()).map((table) => [table.name, table.expiresAt]),
-    );
+    const live = new Map((await instance.describe()).map((table) => [table.name, table]));
 
     const entries: DataframeEntry[] = [];
     for (const { key, meta } of stored) {
-      if (!expiryByTable.has(meta.tableName)) {
+      const table = live.get(meta.tableName);
+      if (!table) {
         await ctx.state.delete(key);
         ctx.log.debug('Dropped provenance for a dataframe the canvas no longer holds', {
           tableName: meta.tableName,
         });
         continue;
       }
-      entries.push({ ...meta, expiresAt: expiryByTable.get(meta.tableName) });
+      entries.push({ ...meta, columnSchema: table.columns, expiresAt: table.expiresAt });
     }
     return entries;
   }
