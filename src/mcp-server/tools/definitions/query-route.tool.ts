@@ -183,7 +183,7 @@ function renderQueryResult(result: QueryRouteResult): string {
 }
 
 export const queryRouteTool = tool('eia_query_route', {
-  inputAliases: { path: 'route' },
+  inputAliases: { path: 'route', facets: 'filters', data: 'columns', limit: 'length' },
   title: 'Query EIA Route Data',
   description:
     'Fetches data from a leaf route with optional facet filters, date range, frequency, and column selection. Use eia_describe_route first to discover valid facet IDs, facet values, column IDs, and frequency codes. Data values are strings in the response (EIA API returns all numeric values as strings, e.g. "9.13"); cast to DOUBLE in SQL when arithmetic is needed. Returns a preview inline and stages nothing by default — one upstream request, whatever total says. Pass stage: true to also page past the preview and stage the accumulated set as a DataCanvas table, then pass the returned dataset name to eia_dataframe_describe for its column names and eia_dataframe_query for SQL. Every dataset a tenant stages lands in the same canvas, so tables from different routes cross-join by name with nothing to thread between calls.',
