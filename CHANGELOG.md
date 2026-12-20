@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.2](changelog/0.6.x/0.6.2.md) — 2026-12-20
+
+Send an identifying User-Agent header to fix HTTP 403 on Node.js, and accept EIA parameter and sibling count aliases across route tools.
+
 ## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-12-20
 
 Find petroleum and natural gas series by key and inspect staged data with accurate SQL types and row coverage.
