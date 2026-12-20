@@ -4,8 +4,8 @@
  * date range. Required reading before constructing filters for eia_query_route.
  * Facet values are fetched from separate /facet/{id} endpoints and merged.
  *
- * High-cardinality facets are capped at this boundary — `EIA_FACET_VALUE_CAP`
- * values per facet, paged with `facet` + `values_offset`. The cap is applied to
+ * Each facet window takes `values_limit` or defaults to `EIA_FACET_VALUE_CAP`,
+ * paged with `facet` + `values_offset`. The cap is applied to
  * the response only; the service's per-route metadata cache keeps the full
  * value set, which is what the search index and offset paging read from.
  *
@@ -31,9 +31,11 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { getServerConfig } from '@/config/server-config.js';
+import { getServerConfig, MAX_FACET_VALUES } from '@/config/server-config.js';
 import { balancingAuthorityAcronyms } from '@/services/eia/balancing-authorities.js';
 import { getEiaApiService, partialFacetLists } from '@/services/eia/eia-service.js';
+import { foldSearchText } from '@/services/eia/fold-search-text.js';
+import { clampCount, countSchema, modeDescription } from '../count-limit.js';
 
 /**
  * True when a facet value's alias only repeats the `id=name` pair the rendered
@@ -70,7 +72,7 @@ const showBlank = (s: string): string => (s.trim() === '' ? `"${s}"` : s);
 
 /**
  * True when a facet value's `id`, `name`, or `alias` contains `needle`, which
- * the caller has already lower-cased — or, on a balancing-authority facet
+ * the caller has already folded — or, on a balancing-authority facet
  * (`acronyms` set), one of the value's ISO/RTO acronyms does, so `ERCOT` finds
  * `ERCO`. The acronym test is an added disjunct: every value the first three
  * match still matches. A plain substring test rather than a pattern: the query
@@ -82,10 +84,11 @@ const matchesQuery = (
   needle: string,
   acronyms: ReadonlyMap<string, readonly string[]> | undefined,
 ): boolean =>
-  v.id.toLowerCase().includes(needle) ||
-  v.name.toLowerCase().includes(needle) ||
-  v.alias?.toLowerCase().includes(needle) === true ||
-  acronyms?.get(v.id)?.some((a) => a.toLowerCase().includes(needle)) === true;
+  needle !== '' &&
+  (foldSearchText(v.id).includes(needle) ||
+    foldSearchText(v.name).includes(needle) ||
+    (v.alias !== undefined && foldSearchText(v.alias).includes(needle)) ||
+    acronyms?.get(v.id)?.some((a) => foldSearchText(a).includes(needle)) === true);
 
 /** An epoch-ms instant as ISO 8601 UTC to the second — `2026-10-28T09:00:00Z`. */
 const utc = (ms: number): string => `${new Date(ms).toISOString().slice(0, 19)}Z`;
@@ -93,7 +96,7 @@ const utc = (ms: number): string => `${new Date(ms).toISOString().slice(0, 19)}Z
 export const describeRouteTool = tool('eia_describe_route', {
   title: 'Describe EIA Route',
   description:
-    'Returns metadata for a leaf route: available facets with their valid values, data column names and units, frequency options, and date range. Call this before eia_query_route to discover valid facet IDs, facet values, column IDs, and frequency codes. Each facet returns a capped window of its values with value_count and values_truncated alongside; pass facet and values_offset to page through the rest of one facet. To find a value by name in a large facet (plant, entity, and mine IDs run to thousands), pass values_query: each facet keeps only the values whose id, name, or alias contains it — on a balancing-authority facet, also a value whose ISO/RTO acronym does, so "ERCOT" finds ERCO — values_matched counts them, and values_offset pages the matches. A values_offset past the last value of a facet returns an empty window for it and a notice naming the count to page against. Facet values are fetched from separate EIA endpoints, merged, and cached per route for 24 hours, after which the next call fetches the route again; a facet whose values EIA did not return is left out of facets, named in unavailable_facets, and fetched again by the next call. When a refresh fails, the cached values are served instead, with a notice naming when they were fetched.',
+    'Returns metadata for a leaf route: available facets with their valid values, data column names and units, frequency options, and date range. Call this before eia_query_route to discover valid facet IDs, facet values, column IDs, and frequency codes. Each facet returns a capped window of its values with value_count and values_truncated alongside. Set values_limit to size each page and use facet and values_offset to continue through one facet. To find a value by name in a large facet (plant, entity, and mine IDs run to thousands), pass values_query: each facet keeps only the values whose id, name, or alias contains it — on a balancing-authority facet, also a value whose ISO/RTO acronym does, so "ERCOT" finds ERCO — values_matched counts them, and values_offset pages the matches. A values_offset past the last value of a facet returns an empty window for it and a notice naming the count to page against. Facet values are fetched from separate EIA endpoints, merged, and cached per route for 24 hours, after which the next call fetches the route again; a facet whose values EIA did not return is left out of facets, named in unavailable_facets, and fetched again by the next call. When a refresh fails, the cached values are served instead, with a notice naming when they were fetched.',
   annotations: { readOnlyHint: true, openWorldHint: false },
   inputAliases: { path: 'route' },
 
@@ -106,10 +109,17 @@ export const describeRouteTool = tool('eia_describe_route', {
       ),
     facet: z
       .string()
-      .min(1)
       .optional()
       .describe(
-        'Restrict the response to one facet by ID (e.g. "stateid"). Use with values_offset to page a facet whose values were truncated, or with values_query to find a value in it. Omit to get every facet.',
+        'Restrict the response to one facet by ID (e.g. "stateid"). Use with values_offset to page a facet whose values were truncated, or with values_query to find a value in it. Omit or pass "" to get every facet.',
+      ),
+    values_limit: countSchema('values_limit', 1, MAX_FACET_VALUES)
+      .optional()
+      .meta(
+        modeDescription(
+          'Page size per facet after filtering and offset. Defaults to the server window. A request above 1,000 returns at most 1,000 values per facet and says so.',
+          'Page size per facet after filtering and offset. Defaults to the server window. At most 1,000.',
+        ),
       ),
     values_offset: z
       .number()
@@ -121,11 +131,14 @@ export const describeRouteTool = tool('eia_describe_route', {
       ),
     values_query: z
       .string()
+      .refine(
+        (value) => value === '' || value.trim() !== '',
+        'values_query must contain at least one non-whitespace character',
+      )
       .trim()
-      .min(1, 'values_query must contain at least one non-whitespace character')
       .optional()
       .describe(
-        'Keep only the facet values whose id, name, or alias contains this text, ignoring case (e.g. "palo verde" on plantCode). On the balancing-authority facets of electricity routes (respondent, fromba, toba, parent, balancing_authority_code), a value also matches when its ISO/RTO acronym contains the text: "ERCOT" finds ERCO, "CAISO" finds CISO, "SPP" finds SWPP and SWPW. A plain substring match, not a pattern or a ranked search. Applied to every facet in the response, before values_offset and the cap. Leading and trailing whitespace is ignored. Omit to list every value.',
+        'Keep only the facet values whose id, name, or alias contains this text, ignoring case, accents, curly versus straight quotes, dash styles and repeated whitespace. U.S. matches US. On the balancing-authority facets of electricity routes (respondent, fromba, toba, parent, balancing_authority_code), a value also matches when its ISO/RTO acronym contains the text: "ERCOT" finds ERCO, "CAISO" finds CISO, "SPP" finds SWPP and SWPW. A plain substring match, not a pattern or a ranked search. Applied to every facet in the response, before values_offset and the cap. Leading and trailing whitespace is ignored. Omit or pass "" to list every value.',
       ),
   }),
 
@@ -157,7 +170,7 @@ export const describeRouteTool = tool('eia_describe_route', {
                   .describe('A valid facet value.'),
               )
               .describe(
-                'Valid values for this facet dimension, starting at values_offset and capped at the window size this server sets. With values_query, only the matching values, in upstream order.',
+                'Valid values starting at values_offset, capped at the window size this server sets unless values_limit overrides it. With values_query, only the matching values, in upstream order.',
               ),
             value_count: z
               .number()
@@ -173,7 +186,7 @@ export const describeRouteTool = tool('eia_describe_route', {
             values_truncated: z
               .boolean()
               .describe(
-                'True when values stops short of values_matched when values_query is set, otherwise of value_count. Call eia_describe_route again with this facet ID, the same values_query, and values_offset set to values_offset + values.length for the next page.',
+                'True when values stops short of values_matched when values_query is set, otherwise of value_count. Call eia_describe_route again with this facet ID, the same values_query and values_limit, and values_offset set to values_offset + values.length for the next page.',
               ),
           })
           .describe('A filterable dimension for this route.'),
@@ -186,6 +199,16 @@ export const describeRouteTool = tool('eia_describe_route', {
       .optional()
       .describe(
         'Facet IDs whose value lists EIA did not return after retries, left out of facets. Each ID still filters eia_query_route — only its values are missing. Call eia_describe_route again to re-fetch these lists alone. Absent when every facet is in facets.',
+      ),
+    values_limit: z
+      .number()
+      .optional()
+      .describe('Applied page size per facet when values_limit was specified.'),
+    next_offset: z
+      .number()
+      .optional()
+      .describe(
+        'When values_limit is set and a facet has more matches, pass this as values_offset to continue any truncated facet.',
       ),
     values_offset: z
       .number()
@@ -250,7 +273,7 @@ export const describeRouteTool = tool('eia_describe_route', {
       .string()
       .optional()
       .describe(
-        'Default-frequency date-range context, composed with the row field carrying the unit of each data column the route metadata gives no unit, the facet value lists EIA publishes partial, and guidance for exhausted facet windows, a values_query no value matched, unavailable facet values, or cached values served because their refresh failed.',
+        'Default-frequency date-range context, composed with the row field carrying the unit of each data column the route metadata gives no unit, the facet value lists EIA publishes partial, and guidance for a clamped values_limit, exhausted facet windows, a values_query no value matched, unavailable facet values, or cached values served because their refresh failed.',
       ),
   },
 
@@ -299,8 +322,7 @@ export const describeRouteTool = tool('eia_describe_route', {
       reason: 'facet_not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'The facet input names an ID the route does not expose.',
-      recovery:
-        "Call eia_describe_route without facet to list this route's facet IDs, then retry with one of them.",
+      recovery: 'Retry with a listed facet ID if available, or without facet for the full route.',
     },
     {
       reason: 'facet_unavailable',
@@ -334,6 +356,7 @@ export const describeRouteTool = tool('eia_describe_route', {
     ctx.log.info('Executing eia_describe_route', {
       route: input.route,
       facet: input.facet,
+      valuesLimit: input.values_limit,
       valuesOffset: input.values_offset,
       valuesQuery: input.values_query,
     });
@@ -341,7 +364,7 @@ export const describeRouteTool = tool('eia_describe_route', {
     // Naming the facet lets the service fail the call when that one list is
     // the one EIA did not return, rather than hand back an empty window.
     const meta = await service.describe(input.route, ctx, {
-      ...(input.facet !== undefined && { facet: input.facet }),
+      ...(input.facet && { facet: input.facet }),
     });
 
     const unavailable = new Set(meta.unfetchedFacets);
@@ -349,21 +372,35 @@ export const describeRouteTool = tool('eia_describe_route', {
     if (input.facet) {
       const selected = facets.find((f) => f.id === input.facet);
       if (!selected) {
-        throw ctx.fail('facet_not_found', `Route "${input.route}" has no facet "${input.facet}".`, {
-          route: input.route,
-          availableFacets: meta.facets.map((f) => f.id),
-          ...ctx.recoveryFor('facet_not_found'),
-        });
+        const availableFacets = meta.facets.map((f) => f.id);
+        const choices = availableFacets.length
+          ? `Available facet IDs are ${availableFacets.join(', ')}.`
+          : 'This route has no facets.';
+        throw ctx.fail(
+          'facet_not_found',
+          `Route "${meta.route}" has no facet "${input.facet}". ${choices}`,
+          {
+            route: meta.route,
+            availableFacets,
+            ...ctx.recoveryFor('facet_not_found'),
+          },
+        );
       }
       facets = [selected];
     }
     // A response restricted to one facet does not report on the others.
     const unavailableFacets = input.facet ? [] : [...unavailable];
 
-    const cap = getServerConfig().facetValueCap;
+    const limit = clampCount(
+      ctx,
+      'eia_describe_route',
+      'values_limit',
+      input.values_limit ?? getServerConfig().facetValueCap,
+      MAX_FACET_VALUES,
+    );
     const offset = input.values_offset;
-    const query = input.values_query;
-    const needle = query?.toLowerCase();
+    const query = input.values_query || undefined;
+    const needle = query === undefined ? undefined : foldSearchText(query);
 
     const windows = facets.map((f) => {
       // The match runs over the full cached list, never over a window, so
@@ -371,7 +408,7 @@ export const describeRouteTool = tool('eia_describe_route', {
       const acronyms = balancingAuthorityAcronyms(meta.route, f.id);
       const pool =
         needle === undefined ? f.values : f.values.filter((v) => matchesQuery(v, needle, acronyms));
-      const window = pool.slice(offset, offset + cap);
+      const window = pool.slice(offset, offset + limit.applied);
       return {
         id: f.id,
         description: f.description,
@@ -429,6 +466,7 @@ export const describeRouteTool = tool('eia_describe_route', {
         `EIA lists only part of the values of ${shownPartial.map((p) => p.id).join(', ')}: ${one ? 'the list holds' : 'the lists hold'} the IDs of the ${new Intl.ListFormat('en').format(partial.frequencies)} series, and rows at other frequencies can carry IDs ${one ? 'it omits' : 'they omit'}. An ID missing from ${one ? 'it' : 'them'} still filters eia_query_route; a query without that filter returns the IDs rows carry, each beside its label in ${shownPartial.map((p) => p.labelField).join(', ')}.`,
       );
     }
+    if (limit.notice) notices.push(limit.notice);
     /**
      * An offset past a facet's last value returns the same shape as a facet
      * enumerated to its end — empty values, nothing truncated — and the offset
@@ -508,6 +546,9 @@ export const describeRouteTool = tool('eia_describe_route', {
       route: meta.route,
       description: meta.description,
       values_offset: offset,
+      ...(input.values_limit !== undefined && { values_limit: limit.applied }),
+      ...(input.values_limit !== undefined &&
+        windows.some((f) => f.values_truncated) && { next_offset: offset + limit.applied }),
       ...(query !== undefined && { values_query: query }),
       facets: windows,
       ...(unavailableFacets.length > 0 && { unavailable_facets: unavailableFacets }),
@@ -571,6 +612,8 @@ export const describeRouteTool = tool('eia_describe_route', {
       );
     }
 
+    if (result.values_limit !== undefined)
+      lines.push(`**Page size per facet:** ${result.values_limit}\n`);
     if (result.facets.length) {
       lines.push('### Facets (filter dimensions)');
       for (const facet of result.facets) {
@@ -578,9 +621,9 @@ export const describeRouteTool = tool('eia_describe_route', {
         // the one the structured fields describe. With a query, the window and
         // the offset run over the matches, not the whole facet.
         const pageable = facet.values_matched ?? facet.value_count;
-        const nextOffset = result.values_offset + facet.values.length;
+        const nextOffset = result.next_offset ?? result.values_offset + facet.values.length;
         const more = facet.values_truncated
-          ? ` (+${pageable - nextOffset} more — eia_describe_route(route="${result.route}", facet="${facet.id}"${query === undefined ? '' : `, values_query=${query}`}, values_offset=${nextOffset}))`
+          ? ` (+${pageable - nextOffset} more — eia_describe_route(route="${result.route}", facet="${facet.id}"${query === undefined ? '' : `, values_query=${query}`}, values_offset=${nextOffset}${result.values_limit === undefined ? '' : `, values_limit=${result.values_limit}`}))`
           : '';
         // A window is anything short of the whole set — capped at the end, or
         // started past the beginning. The last page of a paged facet is not

@@ -17,7 +17,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { type ColumnRename, getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 import { getEiaApiService } from '@/services/eia/eia-service.js';
-import { invertedRange, rolledWeekBound } from '@/services/eia/period-bounds.js';
+import { invertedRange, periodNotices, rolledWeekBound } from '@/services/eia/period-bounds.js';
 import type { EiaWarning } from '@/services/eia/types.js';
 import { clampCount, countSchema, modeDescription } from '../count-limit.js';
 import { literalTableCell, tableRow } from '../literal-table-cell.js';
@@ -200,31 +200,31 @@ export const queryRouteTool = tool('eia_query_route', {
       .record(z.string(), z.union([z.string(), z.array(z.string())]))
       .optional()
       .describe(
-        'Facet filters keyed by facet ID (e.g. { "stateid": "TX", "sectorid": ["RES", "COM"] }). Use the facets[].id values returned by eia_describe_route as keys here. Every value travels in the request URI, which EIA caps at about 8 KB — a few hundred values across all filters; split a longer list across calls.',
+        'Empty strings and empty lists are ignored. Spaces are literal values. Facet filters keyed by facet ID (e.g. { "stateid": "TX", "sectorid": ["RES", "COM"] }). Use the facets[].id values returned by eia_describe_route as keys here. Every value travels in the request URI, which EIA caps at about 8 KB — a few hundred values across all filters; split a longer list across calls.',
       ),
     columns: z
       .array(z.string())
       .optional()
       .describe(
-        'Data column IDs to return (reduces payload). Defaults to all. IDs discoverable via eia_describe_route data_columns[].id. Every row also carries period and each facet ID whatever this lists, so naming those here is unnecessary and they are dropped from the request.',
+        'Data column IDs to return (reduces payload). Empty strings are ignored. Defaults to all. IDs discoverable via eia_describe_route data_columns[].id. Every row also carries period and each facet ID whatever this lists, so naming those here is unnecessary and they are dropped from the request.',
       ),
     frequency: z
       .string()
       .optional()
       .describe(
-        'Aggregation frequency ID (e.g. "monthly", "annual"). Defaults to route default. Valid IDs from eia_describe_route.',
+        'Aggregation frequency ID (e.g. "monthly", "annual"). Omit or pass "" for the route default. Valid IDs from eia_describe_route.',
       ),
     start: z
       .string()
       .optional()
       .describe(
-        'Period start in the route date format (e.g. "2020-01" for monthly, "2020" for annual). Format from eia_describe_route. EIA reads a bound as the period of the effective frequency containing its first day, so a coarser bound selects that one period ("2020" is 2020-01 at monthly, "2020-Q4" is 2020-10). At local-hourly every bound needs its hour and UTC offset (YYYY-MM-DDTHH±HH, e.g. "2024-02-01T02-06").',
+        'Omit or pass "" for no lower bound. Period start in the route date format (e.g. "2020-01" for monthly, "2020" for annual). Format from eia_describe_route. A coarse start begins at its first period ("2020-Q4" begins in October). At local-hourly every bound needs its hour and UTC offset (YYYY-MM-DDTHH±HH, e.g. "2024-02-01T02-06").',
       ),
     end: z
       .string()
       .optional()
       .describe(
-        'Period end, read the same way as start: a coarser end selects only its first period, so "2020" ends at 2020-01 at monthly — use "2020-12" to include the whole year. At hourly a date-only end covers its whole day.',
+        'Period end. Omit or pass "" for no upper bound. A coarse end can stop at its first period or extend later depending on the route. Use an explicit end such as "2020-12" for a full year at monthly frequency. At hourly a date-only end covers its whole day.',
       ),
     sort: z
       .array(
@@ -294,7 +294,7 @@ export const queryRouteTool = tool('eia_query_route', {
       .string()
       .optional()
       .describe(
-        'Composed guidance for empty results or an offset past total, unmatched filter values in complete cached vocabularies, year-only bounds on effective monthly YYYY-MM data, a weekly or four-week-average bound whose hour past 23 EIA read as a later day past a period date, which moves the range by a week (or, with no rows, how EIA read it), and requested/effective length when clamped. Submitted filters and date bounds are preserved.',
+        'Composed guidance for empty results or an offset past total, unmatched filter values in complete cached vocabularies, coarse date bounds and inline rows without a history marker whose periods have not ended in UTC, a weekly or four-week-average bound whose hour past 23 EIA read as a later day past a period date, which moves the range by a week (or, with no rows, how EIA read it), and requested/effective length when clamped. Suggestions leave nonempty filters and date bounds unchanged.',
       ),
     dataset: z
       .string()
@@ -306,7 +306,7 @@ export const queryRouteTool = tool('eia_query_route', {
       .string()
       .optional()
       .describe(
-        'Human-readable note, present whenever dataset is set or staging failed, and otherwise when total exceeds the inline rows. On a stage: true call it opens with the stage outcome: the staged row count and dataset name, naming eia_dataframe_describe for the staged column names (quoting one rename when staging renamed a column) and then eia_dataframe_query for SQL — or, when the canvas failed, that no dataframe was created (dataset is then absent), with the retry — from offset 0 past the first page — and, while rows remain, offset paging. Next, where in the matching set the staged rows sit whenever the stage does not start at row 1, and when staging stopped short of total (the staging row cap this server sets, the time limit of the call, or an upstream page that did not return) the offset to resume from; last, the row range of the inline page (e.g. rows 21–30 of 55), whether it is the last page, and next_offset — and, after a registered stage, that the inline rows page with stage left off, since another stage: true call stages a new table. Where staging was not requested it names the row range of the inline page, says when it is the last page, and names stage: true and eia_dataframe_query as the way to get SQL access to the matching rows — with offset 0 past the first page, since a stage starts at offset — and offset paging while rows remain; where this server has no canvas, it says staging is unavailable on this deployment and, while rows remain, names offset paging instead.',
+        'Human-readable note, present whenever dataset is set or staging failed, and otherwise when total exceeds the inline rows. On a stage: true call it opens with the stage outcome: the staged row count and dataset name, naming eia_dataframe_describe for the staged column names (quoting one rename when staging renamed a column) and then eia_dataframe_query for SQL — or, when the canvas failed, that no dataframe was created (dataset is then absent), with the retry — from offset 0 past the first page — and, while rows remain, offset paging. Next, where in the matching set the staged rows sit whenever the stage does not start at row 1, and when staging stopped short of total (the staging row cap this server sets, the time limit of the call, or an upstream page that did not return) the offset to resume from; any count of staged rows with unfinished periods and no history marker, then the row range of the inline page (e.g. rows 21–30 of 55), whether it is the last page, and next_offset — and, after a registered stage, that the inline rows page with stage left off, since another stage: true call stages a new table. Where staging was not requested it names the row range of the inline page, says when it is the last page, and names stage: true and eia_dataframe_query as the way to get SQL access to the matching rows — with offset 0 past the first page, since a stage starts at offset — and offset paging while rows remain; where this server has no canvas, it says staging is unavailable on this deployment and, while rows remain, names offset paging instead.',
       ),
     truncation_warning: z
       .string()
@@ -458,9 +458,9 @@ export const queryRouteTool = tool('eia_query_route', {
     {
       reason: 'no_data',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'EIA returned no rows and start selects a later period than end at the effective frequency (the range is inverted).',
+      when: 'EIA returned no rows and start appears to select a later period than end at the effective frequency under a first-period reading of coarse bounds.',
       recovery:
-        'Pass an end that selects a period no earlier than start — a coarse end selects only its first period ("2023" is 2023-01 at monthly, so end at 2023-12 to cover the year); otherwise swap start and end.',
+        'Pass an explicit end no earlier than start. A coarse end may select only its first period depending on the route (use 2023-12 for the full year at monthly frequency). Otherwise swap start and end.',
     },
     {
       reason: 'rate_limited',
@@ -484,6 +484,9 @@ export const queryRouteTool = tool('eia_query_route', {
   async handler(requestedInput, ctx) {
     const length = clampCount(ctx, 'eia_query_route', 'length', requestedInput.length, MAX_LENGTH);
     const input = { ...requestedInput, length: length.applied };
+    for (const key of ['frequency', 'start', 'end'] as const) {
+      if (input[key] === '') delete input[key];
+    }
     ctx.log.info('Executing eia_query_route', {
       route: input.route,
       offset: input.offset,
@@ -491,17 +494,12 @@ export const queryRouteTool = tool('eia_query_route', {
       stage: input.stage,
     });
 
-    /**
-     * A filter whose value list is empty sends EIA nothing, so it is unset —
-     * dropped here, before the request, the appliedFilters echo, and staged
-     * provenance, so none of them names a filter EIA never received. Values
-     * themselves pass through as given: a single space is a real facet value.
-     */
-    const filters = Object.fromEntries(
-      Object.entries(input.filters ?? {}).filter(
-        ([, values]) => !Array.isArray(values) || values.length > 0,
-      ),
-    );
+    // Only literal empty strings are form placeholders. A single space is a real facet ID value.
+    const filters: Filters = Object.create(null);
+    for (const [key, raw] of Object.entries(input.filters ?? {})) {
+      const values = Array.isArray(raw) ? raw.filter((value) => value !== '') : raw;
+      if (values.length) filters[key] = values;
+    }
     const hasFilters = Object.keys(filters).length > 0;
 
     /**
@@ -519,7 +517,7 @@ export const queryRouteTool = tool('eia_query_route', {
       {
         accumulate: stagingBridge !== undefined,
         ...(hasFilters && { filters }),
-        ...(input.columns !== undefined && { columns: input.columns }),
+        ...(input.columns !== undefined && { columns: input.columns.filter((id) => id !== '') }),
         ...(input.frequency !== undefined && { frequency: input.frequency }),
         ...(input.start !== undefined && { start: input.start }),
         ...(input.end !== undefined && { end: input.end }),
@@ -570,17 +568,10 @@ export const queryRouteTool = tool('eia_query_route', {
       const rolled = value && rolledWeekBound(side, value, dataResp.frequency, periods);
       if (rolled) notices.push(rolled);
     }
-    // Only monthly year-bound interpretation has been verified against EIA.
-    if (dataResp.frequency === 'monthly' && dataResp.dateFormat === 'YYYY-MM') {
-      for (const bound of ['start', 'end'] as const) {
-        const value = input[bound];
-        if (value?.length !== 4 || ![...value].every((char) => char >= '0' && char <= '9'))
-          continue;
-        notices.push(
-          `At the effective monthly frequency (YYYY-MM), ${bound} ${JSON.stringify(value)} means ${value}-01 (January).${bound === 'end' ? ` Use ${value}-12 as end to include the full year.` : ''} The submitted bound was preserved.`,
-        );
-      }
-    }
+    const now = new Date();
+    const inlinePeriods = periodNotices(dataResp, fetched, now, input);
+    if (inlinePeriods.bounds) notices.push(inlinePeriods.bounds);
+    if (inlinePeriods.unfinished) notices.push(inlinePeriods.unfinished);
 
     /**
      * DataCanvas spillover — the caller asked for it and a canvas is
@@ -608,8 +599,8 @@ export const queryRouteTool = tool('eia_query_route', {
               offset: input.offset,
               length: input.length,
             },
-            truncated: canvasRows.length < total,
-            maxRows: dataResp.accumulated?.cap ?? input.length,
+            truncated: input.offset + canvasRows.length < total,
+            ...(dataResp.accumulated?.capped && { maxRows: dataResp.accumulated.cap }),
           })
         : undefined;
 
@@ -655,6 +646,7 @@ export const queryRouteTool = tool('eia_query_route', {
       stageOutcome = [
         stagedPointer(staging.rowCount, staging.tableName, staging.renamedColumns),
         stagedRange,
+        periodNotices(dataResp, canvasRows, now, 'staged').unfinished,
       ]
         .filter(Boolean)
         .join(' ');

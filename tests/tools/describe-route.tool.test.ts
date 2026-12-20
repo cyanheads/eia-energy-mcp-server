@@ -175,6 +175,100 @@ describe('describeRouteTool', () => {
   // ------------------------------------------------------------------
 
   describe('facet value cap', () => {
+    it.each([2, 4])(
+      'overrides the default for each matching window with values_limit=%i',
+      async (values_limit) => {
+        vi.stubEnv('EIA_FACET_VALUE_CAP', '3');
+        mockDescribe.mockResolvedValue({
+          ...FULL_META,
+          facets: [wideFacet('stateid', 7), wideFacet('sectorid', 8)],
+        });
+        const result = await runToolContract(describeRouteTool, {
+          route: FULL_META.route,
+          values_query: 'State',
+          values_offset: 1,
+          values_limit,
+        });
+        expect(result.structuredContent).toMatchObject({
+          values_limit,
+          next_offset: values_limit + 1,
+          facets: [7, 8].map((count) => ({
+            value_count: count,
+            values_matched: count,
+            values_truncated: true,
+            values: Array.from({ length: values_limit }, (_, i) => ({ id: `S${i + 1}` })),
+          })),
+        });
+        const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+        for (const facet of ['stateid', 'sectorid']) {
+          expect(text).toContain(
+            `facet="${facet}", values_query="State", values_offset=${1 + values_limit}, values_limit=${values_limit})`,
+          );
+        }
+      },
+    );
+
+    it.each([0, 1000, 1001])(
+      'clamps an explicit window and preserves paging notices at offset %i',
+      async (values_offset) => {
+        mockDescribe.mockResolvedValue({ ...FULL_META, facets: [wideFacet('seriesId', 1001)] });
+        const result = await runToolContract(describeRouteTool, {
+          route: 'steo',
+          values_limit: 1500,
+          values_offset,
+        });
+        const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+        const notice = 'Requested values_limit 1500 was clamped to 1000.';
+        expect(result.structuredContent).toMatchObject({
+          notice: expect.stringContaining(notice),
+          values_limit: 1000,
+          facets: [{ values_truncated: values_offset === 0, value_count: 1001 }],
+        });
+        expect(text).toContain(notice);
+        if (values_offset > 0) expect(result.structuredContent).not.toHaveProperty('next_offset');
+        if (values_offset === 0) expect(text).toContain('values_offset=1000, values_limit=1000)');
+        if (values_offset === 1000) expect(text).toContain('S1000=State 1000');
+        if (values_offset === 1001) expect(text).toContain('past the last value');
+      },
+    );
+
+    it.each([0, -1, 1.5])(
+      'rejects values_limit=%i before reading route metadata',
+      async (values_limit) => {
+        const result = await runToolContract(describeRouteTool, {
+          route: FULL_META.route,
+          values_limit,
+        });
+        expect(result.structuredContent).toMatchObject({
+          error: { data: { reason: 'invalid_arguments' } },
+        });
+        expect(JSON.stringify(result.content)).toContain('values_limit');
+        expect(mockDescribe).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([['stateid', 'sectorid'], []])(
+      'names the canonical route and available facets on both surfaces for %j',
+      async (...ids) => {
+        mockDescribe.mockResolvedValue({ ...FULL_META, facets: ids.map((id) => wideFacet(id, 2)) });
+        const result = await runToolContract(describeRouteTool, {
+          route: '/v2/electricity/retail-sales/',
+          facet: 'state',
+        });
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            data: { reason: 'facet_not_found', route: FULL_META.route, availableFacets: ids },
+          },
+        });
+        const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+        expect(text).toContain(FULL_META.route);
+        expect(text).not.toContain('/v2/');
+        for (const id of ids) expect(text).toContain(id);
+        if (!ids.length) expect(text).toContain('no facets');
+        expect(text).not.toContain('to list');
+      },
+    );
+
     it('caps values at EIA_FACET_VALUE_CAP and reports the full count', async () => {
       vi.stubEnv('EIA_FACET_VALUE_CAP', '50');
       _resetServerConfig();
@@ -1242,6 +1336,38 @@ describe('describeRouteTool', () => {
   });
 
   describe('values_query', () => {
+    it.each([
+      ["Cote d'Ivoire", 1],
+      ['Côte  d’Ivoire', 1],
+      ['\u0301', 0],
+      ['São—Tomé', 1],
+    ] as const)('matches %s without changing the echo or alias', async (values_query, count) => {
+      mockDescribe.mockResolvedValue({
+        ...FULL_META,
+        facets: [
+          {
+            id: 'country',
+            description: 'Country',
+            values: [
+              { id: 'CIV', name: "Cote d'Ivoire" },
+              { id: 'STP', name: 'São Tomé', alias: 'Sao-Tome' },
+            ],
+          },
+        ],
+      });
+      const result = await runToolContract(describeRouteTool, {
+        route: FULL_META.route,
+        values_query,
+      });
+      expect(result.structuredContent).toMatchObject({
+        values_query,
+        facets: [{ values_matched: count }],
+      });
+      const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('');
+      expect(text).toContain(values_query);
+      if (values_query.startsWith('São')) expect(text).toContain('Sao-Tome');
+    });
+
     const META = {
       ...FULL_META,
       description: 'Retail',

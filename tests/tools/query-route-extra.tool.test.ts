@@ -8,7 +8,7 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { queryRouteTool } from '@/mcp-server/tools/definitions/query-route.tool.js';
 import * as canvasBridge from '@/services/canvas-bridge/canvas-bridge.js';
 import * as eiaService from '@/services/eia/eia-service.js';
@@ -73,6 +73,20 @@ describe('queryRouteTool — additional coverage', () => {
     mockQuery.mockReset();
   });
 
+  it('keeps a December row and the submitted year even on a one-row page', async () => {
+    mockQuery.mockResolvedValue({ ...BASE_RESPONSE, total: 12, data: [{ period: '2022-12' }] });
+    const result = await runToolContract(queryRouteTool, {
+      route: 'petroleum/pri/gnd',
+      length: 1,
+      end: '2022',
+    });
+    expect(result.structuredContent).toMatchObject({
+      data: [{ period: '2022-12' }],
+      appliedEnd: '2022',
+      next_offset: 1,
+    });
+  });
+
   it.each([undefined, 'monthly'])(
     'discloses year bounds from effective monthly metadata (%s requested)',
     async (frequency) => {
@@ -85,8 +99,8 @@ describe('queryRouteTool — additional coverage', () => {
       });
       expect(result.isError).not.toBe(true);
       const notice = (result.structuredContent as { notice: string }).notice;
-      expect(notice).toContain('start "2020" means 2020-01');
-      expect(notice).toContain('end "2021" means 2021-01');
+      expect(notice).toContain('start "2020" begins at 2020-01');
+      expect(notice).toContain('end "2021" can stop at 2021-01');
       expect(notice).toContain('2021-12');
       expect(JSON.stringify(result.content)).toContain('2021-12');
       expect(mockQuery.mock.calls[0]?.[1]).toMatchObject({ start: '2020', end: '2021' });
@@ -97,13 +111,112 @@ describe('queryRouteTool — additional coverage', () => {
   it.each([
     ['annual', 'YYYY', '2021'],
     ['monthly', 'YYYY-MM', '2021-12'],
-    ['daily', 'YYYY-MM-DD', '2021'],
+    ['daily', 'YYYY-MM-DD', '2021-12-31'],
     ['monthly', '', '2021'],
   ])('preserves fully specified or unverified %s/%s bounds', async (frequency, dateFormat, end) => {
     mockQuery.mockResolvedValue({ ...BASE_RESPONSE, frequency, dateFormat });
     const result = await runToolContract(queryRouteTool, { route: 'steo', end });
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).not.toHaveProperty('notice');
+  });
+
+  it.each(['2022-01', '2022-12'])('reports only the visible period %s', async (period) => {
+    mockQuery.mockResolvedValue({ ...BASE_RESPONSE, total: 12, data: [{ period }] });
+    const result = await runToolContract(queryRouteTool, {
+      route: 'petroleum/pri/gnd',
+      length: 1,
+      end: '2022',
+    });
+    for (const fragment of [
+      `Latest period on this page: ${period}`,
+      'depends on the route',
+      'Use 2022-12 as end',
+    ]) {
+      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(fragment) });
+      expect(JSON.stringify(result.content)).toContain(fragment);
+    }
+  });
+
+  describe('unfinished periods', () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-19T06:30:00Z'));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it.each(['failed', 'unavailable', 'registered'])(
+      'counts inline rows independently when staging is %s',
+      async (status) => {
+        if (status === 'failed') bridgeAnswering({ status });
+        if (status === 'registered') registeringBridge('df_STAGE', 6);
+        const data = [
+          { period: '2027-01' },
+          { period: '2026-11' },
+          { period: '2026-12', history: null },
+          { period: '2026-12' },
+          { period: '2028-01', history: 'PROJECTION' },
+        ];
+        mockQuery.mockResolvedValue({
+          ...BASE_RESPONSE,
+          data,
+          total: 100,
+          notices: ['Facet diagnostic.'],
+          accumulated: { rows: [...data, { period: '2027-03' }], cap: 6, capped: true },
+        });
+        const result = await runToolContract(queryRouteTool, {
+          route: 'steo',
+          stage: true,
+          offset: 7,
+          length: 5,
+        });
+        expect(result.structuredContent).toMatchObject({
+          data,
+          notice: expect.stringContaining('Facet diagnostic.'),
+        });
+        const text = JSON.stringify(result.content);
+        for (const fragment of [
+          '3 of 5 inline rows',
+          '2026-12-19 UTC, starting with 2026-12',
+          'estimates or forecasts',
+        ]) {
+          expect(result.structuredContent).toMatchObject({
+            notice: expect.stringContaining(fragment),
+          });
+          expect(text).toContain(fragment);
+        }
+        if (status === 'registered') {
+          expect(result.structuredContent).toMatchObject({
+            canvas_preview_note: expect.stringContaining('4 of 6 staged rows'),
+          });
+          expect(text).toContain('4 of 6 staged rows');
+        } else expect(text).not.toContain('4 of 6 staged rows');
+      },
+    );
+
+    it('reports later unfinished rows only on the staged table', async () => {
+      registeringBridge('df_STAGE', 3);
+      mockQuery.mockResolvedValue({
+        ...BASE_RESPONSE,
+        total: 3,
+        accumulated: {
+          rows: [...BASE_RESPONSE.data, { period: '2026-12' }],
+          cap: 10,
+          capped: false,
+        },
+      });
+      const result = await runToolContract(queryRouteTool, {
+        route: 'steo',
+        stage: true,
+        length: 2,
+      });
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(result.structuredContent).toMatchObject({
+        canvas_preview_note: expect.stringContaining('1 of 3 staged rows'),
+      });
+      expect(JSON.stringify(result.content)).toContain('1 of 3 staged rows');
+    });
   });
 
   it.each([false, true])(
@@ -200,11 +313,13 @@ describe('queryRouteTool — additional coverage', () => {
         notice: expect.stringContaining('length 5001 was clamped to 5000'),
       });
       expect(JSON.stringify(result.content)).toContain('length 5001 was clamped to 5000');
-      if (stage)
+      if (stage) {
         expect(register.mock.calls[0]?.[1]).toMatchObject({
-          maxRows: 5000,
+          truncated: false,
           queryParams: { length: 5000 },
         });
+        expect(register.mock.calls[0]?.[1]).not.toHaveProperty('maxRows');
+      }
     },
   );
 
@@ -421,6 +536,7 @@ describe('queryRouteTool — additional coverage', () => {
           expect(text).toContain(fragment);
         }
         expect(contract.recovery).toContain('2023-12');
+        expect(contract.recovery).toContain('may');
         expect(contract.recovery).not.toMatch(/^Swap/);
       },
     );
@@ -702,6 +818,59 @@ describe('queryRouteTool — additional coverage', () => {
     expect(enrichment.appliedEnd).toBeUndefined();
     expect(enrichment.appliedFrequency).toBeUndefined();
     expect(enrichment.appliedColumns).toBeUndefined();
+  });
+
+  it.each([false, true])(
+    'records a complete suffix without a cap (accumulated %s)',
+    async (accumulated) => {
+      const register = registeringBridge('df_END', 2);
+      mockQuery.mockResolvedValue({
+        ...BASE_RESPONSE,
+        total: 12,
+        ...(accumulated && {
+          data: BASE_RESPONSE.data.slice(0, 1),
+          accumulated: { rows: BASE_RESPONSE.data, capped: false, cap: 25000 },
+        }),
+      });
+      const result = await runToolContract(queryRouteTool, {
+        route: BASE_RESPONSE.route,
+        stage: true,
+        offset: 10,
+        length: accumulated ? 1 : 2,
+      });
+      expect(register.mock.calls[0]?.[1]).toMatchObject({ truncated: false });
+      expect(register.mock.calls[0]?.[1]).not.toHaveProperty('maxRows');
+      expect(JSON.stringify(result.content)).toContain('11–12 of 12');
+      if (accumulated) expect(result.structuredContent).toHaveProperty('next_offset', 11);
+      else expect(result.structuredContent).not.toHaveProperty('next_offset');
+    },
+  );
+
+  it('omits literal empty strings before querying, echoing and staging', async () => {
+    const register = registeringBridge('df_FORM', 2);
+    mockQuery.mockResolvedValue(BASE_RESPONSE);
+    const result = await runToolContract(queryRouteTool, {
+      route: BASE_RESPONSE.route,
+      filters: { stateid: ['WA', ''], sectorid: '', other: [''], primeMover: ' ' },
+      columns: ['sales', ''],
+      frequency: '',
+      start: '',
+      end: '',
+      stage: true,
+    });
+    const filters = { stateid: ['WA'], primeMover: ' ' };
+    expect(mockQuery.mock.calls[0]?.[1].columns).toEqual(['sales']);
+    for (const params of [mockQuery.mock.calls[0]?.[1], register.mock.calls[0]?.[1].queryParams]) {
+      expect(params.filters).toEqual(filters);
+      for (const key of ['frequency', 'start', 'end']) expect(params).not.toHaveProperty(key);
+    }
+    expect(result.structuredContent).toHaveProperty('appliedFilters', filters);
+    expect(JSON.stringify(result.content)).toContain('**stateid:** WA');
+    for (const key of ['appliedFrequency', 'appliedStart', 'appliedEnd']) {
+      expect(result.structuredContent).not.toHaveProperty(key);
+      expect(JSON.stringify(result.content)).not.toContain(key);
+    }
+    expect(JSON.stringify(result.content)).not.toContain('sectorid');
   });
 
   // #55 — a filter whose value list is empty sends EIA nothing, so it is unset:
@@ -987,7 +1156,7 @@ describe('queryRouteTool — additional coverage', () => {
       period: `2024-${String((i % 12) + 1).padStart(2, '0')}`,
       value: String(i),
     }));
-    registeringBridge('df_PARTIAL', 5100);
+    const register = registeringBridge('df_PARTIAL', 5100);
 
     mockQuery.mockResolvedValue({
       ...BASE_RESPONSE,
@@ -1003,6 +1172,8 @@ describe('queryRouteTool — additional coverage', () => {
     const result = await queryRouteTool.handler(input, ctx);
 
     expect(result.canvas_preview_note).toContain('5,100 rows staged as df_PARTIAL');
+    expect(register.mock.calls[0]?.[1]).toMatchObject({ truncated: true });
+    expect(register.mock.calls[0]?.[1]).not.toHaveProperty('maxRows');
     expect(result.canvas_preview_note).toContain('Staging stopped before the end');
     expect(result.canvas_preview_note).toContain('1–5,100 of 20,000');
     expect(result.canvas_preview_note).toContain('offset 5,100');
@@ -1015,7 +1186,7 @@ describe('queryRouteTool — additional coverage', () => {
       period: `2024-${String((i % 12) + 1).padStart(2, '0')}`,
       value: String(i),
     }));
-    registeringBridge('df_LATE', 5100);
+    const register = registeringBridge('df_LATE', 5100);
     mockQuery.mockResolvedValue({
       ...BASE_RESPONSE,
       total: 20000,
@@ -1031,6 +1202,8 @@ describe('queryRouteTool — additional coverage', () => {
 
     expect(result.isError).toBeFalsy();
     expect(note).toContain('5,100 rows staged as df_LATE');
+    expect(register.mock.calls[0]?.[1]).toMatchObject({ truncated: true });
+    expect(register.mock.calls[0]?.[1]).not.toHaveProperty('maxRows');
     expect(note).toContain("Staging stopped when the call's time limit ran out");
     expect(note).toContain('1–5,100 of 20,000');
     expect(note).toContain('Re-query with offset 5,100 and stage: true');

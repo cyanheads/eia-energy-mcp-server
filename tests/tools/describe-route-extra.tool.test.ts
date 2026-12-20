@@ -57,8 +57,27 @@ describe('describeRouteTool — additional coverage', () => {
       ).not.toThrow();
     });
 
-    it('rejects an empty facet string (min 1)', () => {
-      expect(() => describeRouteTool.input.parse({ route: 'steo', facet: '' })).toThrow();
+    it('treats empty optional strings like omissions on both surfaces', async () => {
+      const route = 'steo';
+      mockDescribe.mockResolvedValue({
+        route,
+        description: 'Outlook',
+        facets: [{ id: 'series', description: 'Series', values: [{ id: 'X', name: 'Power' }] }],
+        dataColumns: [],
+        frequencies: [],
+        dateRange: { start: '2000-01', end: '2024-12' },
+        defaultFrequency: 'monthly',
+        defaultDateFormat: 'YYYY-MM',
+      });
+      const result = await runToolContract(describeRouteTool, {
+        route,
+        facet: '',
+        values_query: '',
+      });
+      expect(result.isError).not.toBe(true);
+      expect(mockDescribe.mock.calls[0]?.[2]).toEqual({});
+      expect(result.structuredContent).not.toHaveProperty('values_query');
+      expect(textOf(result.content)).toContain('X=Power');
     });
 
     it('rejects a negative values_offset', () => {
@@ -75,7 +94,7 @@ describe('describeRouteTool — additional coverage', () => {
 
     it('rejects a values_query of whitespace alone, as eia_search_routes rejects a blank query', () => {
       const message = 'values_query must contain at least one non-whitespace character';
-      for (const values_query of ['', '   ', '\t\n']) {
+      for (const values_query of ['   ', '\t\n']) {
         expect(() => describeRouteTool.input.parse({ route: 'steo', values_query })).toThrow(
           message,
         );
@@ -93,7 +112,7 @@ describe('describeRouteTool — additional coverage', () => {
       expect(describeRouteTool.input.parse({ route: 'steo' }).values_query).toBeUndefined();
     });
 
-    it('advertises values_query with the same JSON Schema shape as the search query', () => {
+    it('advertises optional strings accepting empty input and a required nonempty search query', () => {
       const advertised = (schema: z.ZodType, key: string) => {
         const json = z.toJSONSchema(schema, { io: 'input' }) as {
           properties: Record<string, { type?: string; minLength?: number }>;
@@ -101,13 +120,13 @@ describe('describeRouteTool — additional coverage', () => {
         };
         return { ...json.properties[key], required: json.required?.includes(key) ?? false };
       };
-      const valuesQuery = advertised(describeRouteTool.input, 'values_query');
+      for (const field of ['facet', 'values_query']) {
+        const schema = advertised(describeRouteTool.input, field);
+        expect(schema).toMatchObject({ type: 'string', required: false });
+        expect(schema.minLength).toBeUndefined();
+      }
       const searchQuery = advertised(searchRoutesTool.input, 'query');
-      expect(valuesQuery).toMatchObject({ type: 'string', minLength: 1, required: false });
-      expect({ type: valuesQuery.type, minLength: valuesQuery.minLength }).toEqual({
-        type: searchQuery.type,
-        minLength: searchQuery.minLength,
-      });
+      expect(searchQuery).toMatchObject({ type: 'string', minLength: 1, required: true });
     });
 
     it('rejects a whitespace values_query before asking the service for anything', async () => {

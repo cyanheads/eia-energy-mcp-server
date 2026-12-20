@@ -1,6 +1,7 @@
 /**
  * @fileoverview The cap shared by the count inputs — eia_query_route `length`,
- * eia_dataframe_query `row_limit` and `preview`, eia_search_routes `limit`: the
+ * eia_dataframe_query `row_limit` and `preview`, eia_search_routes `limit`, and
+ * eia_describe_route `values_limit`. Includes the
  * input schema, which advertises no maximum while EIA_CLAMP_LIMITS is on (the
  * default) and advertises and enforces the cap when it is off, and the clamp
  * that lowers an over-cap request with a notice, an info log line, and a
@@ -19,7 +20,8 @@ const clamps = createCounter(
 );
 
 /** The tools whose count inputs clamp. */
-type CountTool = 'eia_dataframe_query' | 'eia_query_route' | 'eia_search_routes';
+type CountTool =
+  'eia_dataframe_query' | 'eia_describe_route' | 'eia_query_route' | 'eia_search_routes';
 
 /**
  * A whole-number count field of at least `min`. With clamping on it advertises

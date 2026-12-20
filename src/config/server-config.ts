@@ -7,6 +7,9 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
+/** Largest per-facet page allowed for both the server default and an explicit request. */
+export const MAX_FACET_VALUES = 1000;
+
 /**
  * Each numeric variable is bounded above as well as below, so a value no
  * consumer can use stops startup naming the variable instead of failing calls
@@ -17,7 +20,7 @@ import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
  * - `EIA_CANVAS_MAX_ROWS` ≤ 250,000 (50 EIA pages). Staging runs inside one
  *   call's 56 s deadline, which cannot fetch many more 5,000-row pages than
  *   that, and the accumulated rows sit in memory until registered.
- * - `EIA_FACET_VALUE_CAP` ≤ 1,000. It sizes every facet's window in one
+ * - `EIA_FACET_VALUE_CAP` ≤ 1,000. It defaults every facet's window in one
  *   eia_describe_route response; past that a route with several large facets
  *   answers in megabytes, and values_offset and values_query page or narrow a
  *   facet instead.
@@ -47,10 +50,10 @@ const ServerConfigSchema = z.object({
     .number()
     .int()
     .positive()
-    .max(1000)
+    .max(MAX_FACET_VALUES)
     .default(50)
     .describe(
-      'Facet values eia_describe_route returns per facet before truncating (default 50, at most 1000)',
+      'Default page size per facet when eia_describe_route omits values_limit (default 50, at most 1000)',
     ),
   dataframeDropEnabled: z
     .stringbool()
@@ -60,7 +63,7 @@ const ServerConfigSchema = z.object({
     .stringbool()
     .default(true)
     .describe(
-      'Lower an over-cap count input (eia_query_route length, eia_dataframe_query row_limit and preview, eia_search_routes limit) to its cap with a notice; false advertises and enforces each cap as a schema maximum instead',
+      'Lower an over-cap count input (eia_query_route length, eia_dataframe_query row_limit and preview, eia_search_routes limit, eia_describe_route values_limit) to its cap with a notice. Set false to advertise and enforce each cap as a schema maximum.',
     ),
 });
 

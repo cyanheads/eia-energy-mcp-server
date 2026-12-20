@@ -10,10 +10,58 @@ import {
   impossiblePeriod,
   invertedRange,
   lacksUtcOffset,
+  periodNotices,
   rolledWeekBound,
 } from '@/services/eia/period-bounds.js';
 
+describe('periodNotices', () => {
+  const now = new Date('2024-04-01T00:00:00Z');
+  it.each([
+    ['annual', 'YYYY', '2023', '2024'],
+    ['quarterly', 'YYYY-"Q"Q', '2024-Q1', '2024-Q2'],
+    ['monthly', 'YYYY-MM', '2024-03', '2024-04'],
+    ['daily', 'YYYY-MM-DD', '2024-03-31', '2024-04-01'],
+    ['weekly', 'YYYY-MM-DD', '2024-03-31', '2024-04-01'],
+    ['four-week-average', 'YYYY-MM-DD', '2024-03-31', '2024-04-01'],
+    ['hourly', 'YYYY-MM-DD"T"HH24', '2024-03-31T23', '2024-04-01T00'],
+    ['local-hourly', 'YYYY-MM-DD"T"HH24TZH', '2024-04-01T05+06', '2024-03-31T18-06'],
+  ])(
+    'checks UTC boundaries and ignores marked or unreadable %s rows',
+    (frequency, dateFormat, done, open) => {
+      const rows = [
+        { period: done },
+        { period: open, history: 'HISTORIC' },
+        { period: open, history: ' ' },
+        { period: null },
+        { period: '2025-02-29' },
+        { period: '2025-01-01T00+99' },
+      ];
+      const result = periodNotices({ frequency, dateFormat }, rows, now);
+      expect(result.unfinished).toContain('1 of 6 inline rows');
+      expect(result.unfinished).toContain(`starting with ${open}`);
+      expect(
+        periodNotices({ frequency, dateFormat }, [{ period: done }], now).unfinished,
+      ).toBeUndefined();
+    },
+  );
+  it.each([
+    ['quarterly', 'YYYY-"Q"Q', '2024', '2024-Q4'],
+    ['monthly', 'YYYY-MM', '2024-Q2', '2024-06'],
+    ['daily', 'YYYY-MM-DD', '2024-02', '2024-02-29'],
+    ['weekly', 'YYYY-MM-DD', '2023-02', '2023-02-28'],
+    ['four-week-average', 'YYYY-MM-DD', '2024', '2024-12-31'],
+    ['hourly', 'YYYY-MM-DD"T"HH24', '2024-Q2', '2024-06-30'],
+  ])('gives the last explicit %s end even without rows', (frequency, dateFormat, end, last) => {
+    expect(periodNotices({ frequency, dateFormat }, [], now, { end }).bounds).toContain(
+      `Use ${last} as end`,
+    );
+  });
+});
+
 describe('invertedRange', () => {
+  it('qualifies a possible first-period cutoff', () => {
+    expect(invertedRange('2024-02', '2024', 'monthly')).toContain('if');
+  });
   it.each([
     // EIA answered each of these with rows.
     ['monthly', '2023-01', '2023'],

@@ -1,8 +1,7 @@
 /**
- * @fileoverview How EIA reads a `start`/`end` bound at a given frequency. EIA
- * takes each bound as the period of the effective frequency that contains the
- * bound's first day (`2023` is 2023-01 at monthly, `2023-Q4` is 2023-10,
- * `2023-04-15` is 2023-04), so bounds of mixed granularity cannot be ordered
+ * @fileoverview EIA bounds and response periods. A coarse end can select its
+ * first period or extend beyond it depending on the route. The first-period
+ * reading helps diagnose empty results. Mixed granularities cannot be ordered
  * as strings. At `hourly` a bound without an hour — or with a UTC offset — is
  * read as its first day, which as an end covers the whole day; at
  * `local-hourly` every bound carries an offset and two bounds compare as
@@ -14,6 +13,8 @@
  * judged from EIA's answer by `rolledWeekBound`.
  * @module services/eia/period-bounds
  */
+
+import type { DataRow } from './types.js';
 
 /** Granularity of a bound as written, coarsest first. */
 type Precision = 'year' | 'quarter' | 'month' | 'day' | 'hour';
@@ -291,15 +292,17 @@ function selectedPeriod(
   }
 }
 
-/** The finest bound granularity each modeled frequency resolves; a coarser end selects only its first period. */
-const RESOLUTION: Record<string, Precision> = {
-  annual: 'year',
-  quarterly: 'quarter',
-  monthly: 'month',
-  weekly: 'day',
-  daily: 'day',
-  hourly: 'day',
-};
+/** Verified response shapes. An hourly date-only end already covers the entire day. */
+const FORMATS = new Map<string, { format: string; precision: Precision }>([
+  ['annual', { format: 'YYYY', precision: 'year' }],
+  ['quarterly', { format: 'YYYY-"Q"Q', precision: 'quarter' }],
+  ['monthly', { format: 'YYYY-MM', precision: 'month' }],
+  ['weekly', { format: 'YYYY-MM-DD', precision: 'day' }],
+  ['four-week-average', { format: 'YYYY-MM-DD', precision: 'day' }],
+  ['daily', { format: 'YYYY-MM-DD', precision: 'day' }],
+  ['hourly', { format: 'YYYY-MM-DD"T"HH24', precision: 'hour' }],
+  ['local-hourly', { format: 'YYYY-MM-DD"T"HH24TZH', precision: 'hour' }],
+]);
 const PRECISION_ORDER: readonly Precision[] = ['year', 'quarter', 'month', 'day', 'hour'];
 
 /**
@@ -309,14 +312,15 @@ const PRECISION_ORDER: readonly Precision[] = ['year', 'quarter', 'month', 'day'
  * not coarser than the frequency resolves.
  */
 function spanEnd(end: PeriodBound, frequency: string): string | undefined {
-  const resolution = RESOLUTION[frequency];
+  if (frequency === 'local-hourly') return;
+  const resolution = frequency === 'hourly' ? 'day' : FORMATS.get(frequency)?.precision;
   if (!resolution) return;
   if (PRECISION_ORDER.indexOf(end.precision) >= PRECISION_ORDER.indexOf(resolution)) return;
   const lastMonth =
     end.precision === 'year' ? 12 : end.precision === 'quarter' ? end.month + 2 : end.month;
   if (frequency === 'quarterly') return `${end.year}-Q4`;
   if (frequency === 'monthly') return `${end.year}-${pad(lastMonth)}`;
-  const lastDay = new Date(Date.UTC(end.year, lastMonth, 0)).getUTCDate();
+  const lastDay = daysInMonth(end.year, lastMonth);
   return `${end.year}-${pad(lastMonth)}-${pad(lastDay)}`;
 }
 
@@ -343,9 +347,89 @@ export function invertedRange(start: string, end: string, frequency: string): st
   const widenedPeriod = widenedBound && selectedPeriod(widenedBound, 'end', frequency);
   const fix =
     widened !== undefined && widenedPeriod && from.key <= widenedPeriod.key
-      ? `A coarse end selects only its first period — pass end ${JSON.stringify(widened)} to cover all of ${end}.`
+      ? `To request all of ${end}, pass end ${JSON.stringify(widened)}.`
       : 'Swap start and end.';
-  return `Date range is inverted at the effective ${frequency} frequency: start ${JSON.stringify(start)} selects ${from.label}, after end ${JSON.stringify(end)}, which selects ${to.label}. ${fix}`;
+  const condition = widened ? ' if this route takes the coarse end as its first period' : '';
+  return `Date range is inverted at the effective ${frequency} frequency${condition}: start ${JSON.stringify(start)} selects ${from.label}, after end ${JSON.stringify(end)}, which selects ${to.label}. ${fix}`;
+}
+
+/** Exclusive UTC end of a row's period. Weekly series carry the week-ending date. */
+function periodEndMs(bound: PeriodBound): number {
+  const { year, month, day, hour, offsetHours } = bound;
+  if (hour !== undefined)
+    return dayNumber(year, month, day) * DAY_MS + (hour + 1 - (offsetHours ?? 0)) * HOUR_MS;
+  if (bound.precision === 'day') return dayNumber(year, month, day + 1) * DAY_MS;
+  const months = bound.precision === 'year' ? 12 : bound.precision === 'quarter' ? 3 : 1;
+  return dayNumber(year, month + months, 1) * DAY_MS;
+}
+
+/** Describe only periods visible in the supplied population, irrespective of sort order or total. */
+export function periodNotices(
+  { frequency, dateFormat }: { frequency: string; dateFormat: string },
+  rows: readonly DataRow[],
+  now: Date,
+  page: { start?: string | undefined; end?: string | undefined } | 'staged' = {},
+): { bounds?: string; unfinished?: string } {
+  const shape = FORMATS.get(frequency);
+  if (!shape || shape.format !== dateFormat) return {};
+  let earliest: string | undefined;
+  let earliestMs = Infinity;
+  let latest: string | undefined;
+  let latestMs = -Infinity;
+  let count = 0;
+  for (const { period, history } of rows) {
+    if (!period) continue;
+    const bound = parseBound(period);
+    if (!bound || bound.precision !== shape.precision) continue;
+    if ((frequency === 'local-hourly') !== (bound.offsetHours !== undefined)) continue;
+    if (bound.offsetHours !== undefined && (bound.offsetHours < -12 || bound.offsetHours > 14))
+      continue;
+    const endMs = periodEndMs(bound);
+    if (endMs > latestMs) {
+      latestMs = endMs;
+      latest = period;
+    }
+    if (endMs <= now.getTime() || history?.trim()) continue;
+    count++;
+    if (endMs < earliestMs) {
+      earliestMs = endMs;
+      earliest = period;
+    }
+  }
+  const result: { bounds?: string; unfinished?: string } = {};
+  if (earliest) {
+    const asOf =
+      shape.precision === 'hour'
+        ? now.toISOString().slice(0, 19).replace('T', ' ')
+        : now.toISOString().slice(0, 10);
+    const population = page === 'staged' ? 'staged' : 'inline';
+    result.unfinished = `${count} of ${rows.length} ${population} ${rows.length === 1 ? 'row' : 'rows'} ${count === 1 ? 'lacks' : 'lack'} a history marker for periods that have not ended as of ${asOf} UTC, starting with ${earliest}. Values may be estimates or forecasts.`;
+  }
+  if (page === 'staged') return result;
+  const guidance: string[] = [];
+  for (const side of ['start', 'end'] as const) {
+    const value = page[side];
+    const bound = value && parseBound(value);
+    if (!bound) continue;
+    const last = spanEnd(bound, frequency);
+    if (!last) continue;
+    const first =
+      frequency === 'monthly'
+        ? `${bound.year}-${pad(bound.month)}`
+        : frequency === 'quarterly'
+          ? `${bound.year}-Q1`
+          : `${bound.year}-${pad(bound.month)}-01`;
+    guidance.push(
+      side === 'start'
+        ? `start "${value}" begins at ${first}.`
+        : `end "${value}" can stop at ${first} or extend later. This depends on the route. Use ${last} as end to request the full ${bound.precision}.`,
+    );
+  }
+  if (guidance.length) {
+    const observed = latest ? ` Latest period on this page: ${latest}.` : '';
+    result.bounds = `At the effective ${frequency} frequency (${dateFormat}), ${guidance.join(' The ')}${observed} Submitted bounds were preserved.`;
+  }
+  return result;
 }
 
 /** Days since 1970-01-01; unlike `Date.UTC`, a year before 100 stays that year. */

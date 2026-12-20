@@ -50,14 +50,14 @@
         },
         {
           "name": "EIA_FACET_VALUE_CAP",
-          "description": "Facet values eia_describe_route returns per facet before truncating. Page past it with the tool's facet and values_offset inputs, or narrow a facet with values_query. At most 1000.",
+          "description": "Default page size per facet when eia_describe_route omits values_limit. At most 1000. Use values_offset to page and values_query to narrow the list.",
           "format": "string",
           "isRequired": false,
           "default": "50"
         },
         {
           "name": "EIA_CLAMP_LIMITS",
-          "description": "Lower an over-cap eia_query_route length, eia_dataframe_query row_limit or preview, or eia_search_routes limit to its cap with a notice. 'false' advertises and enforces each cap as a schema maximum instead.",
+          "description": "Lower an over-cap eia_query_route length, eia_dataframe_query row_limit or preview, eia_search_routes limit, or eia_describe_route values_limit to its cap with a notice. 'false' advertises and enforces each cap as a schema maximum instead.",
           "format": "string",
           "isRequired": false,
           "default": "true"
@@ -123,14 +123,14 @@
         },
         {
           "name": "EIA_FACET_VALUE_CAP",
-          "description": "Facet values eia_describe_route returns per facet before truncating. Page past it with the tool's facet and values_offset inputs, or narrow a facet with values_query. At most 1000.",
+          "description": "Default page size per facet when eia_describe_route omits values_limit. At most 1000. Use values_offset to page and values_query to narrow the list.",
           "format": "string",
           "isRequired": false,
           "default": "50"
         },
         {
           "name": "EIA_CLAMP_LIMITS",
-          "description": "Lower an over-cap eia_query_route length, eia_dataframe_query row_limit or preview, or eia_search_routes limit to its cap with a notice. 'false' advertises and enforces each cap as a schema maximum instead.",
+          "description": "Lower an over-cap eia_query_route length, eia_dataframe_query row_limit or preview, eia_search_routes limit, or eia_describe_route values_limit to its cap with a notice. 'false' advertises and enforces each cap as a schema maximum instead.",
           "format": "string",
           "isRequired": false,
           "default": "true"

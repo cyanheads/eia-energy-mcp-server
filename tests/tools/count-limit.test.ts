@@ -1,9 +1,9 @@
 /**
  * @fileoverview The count inputs' shared cap: the schema and description per
  * EIA_CLAMP_LIMITS mode, the clamp table with its notice, log line, and
- * counter, and what tools/list advertises for the four inputs that use it —
+ * counter, and what tools/list advertises for the inputs that use it —
  * eia_query_route `length`, eia_dataframe_query `row_limit` and `preview`,
- * eia_search_routes `limit`. Per-tool tests prove only the wiring.
+ * eia_search_routes `limit`, eia_describe_route `values_limit`. Per-tool tests prove only the wiring.
  * @module tests/tools/count-limit.test
  */
 
@@ -128,6 +128,7 @@ describe('clampCount', RELOAD_TIMEOUT, () => {
     ['eia_query_route', 'length', 5001, 5000],
     ['eia_dataframe_query', 'preview', 2000, 1000],
     ['eia_search_routes', 'limit', 31, 30],
+    ['eia_describe_route', 'values_limit', 1001, 1000],
   ] as const)(
     '%s %s %i lowers to %i with one notice, one log line, and one count',
     async (tool, field, requested, cap) => {
@@ -153,12 +154,13 @@ describe('clampCount', RELOAD_TIMEOUT, () => {
   );
 });
 
-/** The four count inputs as tools/list advertises them, from freshly loaded definitions. */
+/** The count inputs as tools/list advertises them, from freshly loaded definitions. */
 async function advertisedCounts() {
-  const [query, dataframe, search] = await Promise.all([
+  const [query, dataframe, search, metadata] = await Promise.all([
     import('@/mcp-server/tools/definitions/query-route.tool.js'),
     import('@/mcp-server/tools/definitions/dataframe-query.tool.js'),
     import('@/mcp-server/tools/definitions/search-routes.tool.js'),
+    import('@/mcp-server/tools/definitions/describe-route.tool.js'),
   ]);
   const queryProps = emit(query.queryRouteTool.input).properties;
   const dataframeProps = emit(dataframe.dataframeQueryTool.input).properties;
@@ -168,20 +170,27 @@ async function advertisedCounts() {
       query: query.queryRouteTool,
       dataframe: dataframe.dataframeQueryTool,
       search: search.searchRoutesTool,
+      metadata: metadata.describeRouteTool,
     },
     inputs: {
       'eia_query_route.length': queryProps.length,
       'eia_dataframe_query.row_limit': dataframeProps.row_limit,
       'eia_dataframe_query.preview': dataframeProps.preview,
       'eia_search_routes.limit': searchProps.limit,
+      'eia_describe_route.values_limit': emit(metadata.describeRouteTool.input).properties
+        .values_limit,
     } as Record<string, Record<string, unknown> | undefined>,
   };
 }
 
-describe('tools/list — the four count inputs', RELOAD_TIMEOUT, () => {
+describe('tools/list — count inputs', RELOAD_TIMEOUT, () => {
   it('advertise no maximum with clamping on, and state default and cap once', async () => {
     const { inputs } = await advertisedCounts();
-    expect(Object.keys(inputs)).toHaveLength(4);
+    expect(Object.keys(inputs)).toHaveLength(5);
+    expect(inputs['eia_describe_route.values_limit']).toMatchObject({
+      minimum: 1,
+      description: expect.stringContaining('1,000'),
+    });
     for (const [name, property] of Object.entries(inputs)) {
       expect(property, name).toBeDefined();
       expect(property, name).not.toHaveProperty('maximum');
@@ -219,6 +228,17 @@ describe('tools/list — the four count inputs', RELOAD_TIMEOUT, () => {
   it('advertise and enforce each cap with EIA_CLAMP_LIMITS=false', async () => {
     vi.stubEnv('EIA_CLAMP_LIMITS', 'false');
     const { tools, inputs } = await advertisedCounts();
+    expect(inputs['eia_describe_route.values_limit']).toMatchObject({
+      type: 'integer',
+      minimum: 1,
+      maximum: 1000,
+    });
+    for (const values_limit of [0, -1, 2.5, 1001]) {
+      expect(tools.metadata.input.safeParse({ route: 'steo', values_limit }).success).toBe(false);
+    }
+    expect(tools.metadata.input.safeParse({ route: 'steo', values_limit: 1000 }).success).toBe(
+      true,
+    );
     expect(inputs['eia_query_route.length']).toMatchObject({
       type: 'integer',
       maximum: 5000,
