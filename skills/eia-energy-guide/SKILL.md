@@ -4,14 +4,14 @@ description: Gates for answering U.S. energy questions with the eia_* tools (EIA
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.0"
+  version: "1.1"
 ---
 
 ## Scope
 
 EIA publishes U.S. energy statistics: electricity, petroleum, natural gas, coal, nuclear outages, densified biomass, crude-oil imports, the integrated monthly totals (`total-energy`), state estimates (`seds`), and projections (`steo`, `aeo`, `ieo`). The `international` route holds country-level production, consumption, and trade. `co2-emissions` is deprecated upstream and no longer updated; state CO2 lives in `seds`. EIA carries no NYMEX futures prices after April 5, 2024: on `natural-gas/pri/fut` the futures series (`RNGC1`–`RNGC4`) end there, and only the Henry Hub spot series (`RNGWHHD`) keeps updating.
 
-Some routes to know by name, since search does not reach every phrasing (e.g. "net generation by plant" misses the plant route; "individual power plants" finds it):
+Use these routes to check the scope of a search result.
 
 | Question | Route |
 |:--|:--|
@@ -22,7 +22,7 @@ Some routes to know by name, since search does not reach every phrasing (e.g. "n
 | WTI, Brent, and product spot prices | `petroleum/pri/spt` |
 | State estimates for every energy source and sector | `seds`, one series per `seriesId` (`MGTCB`); search finds a series by name or by its ID |
 | National monthly totals — primary energy consumption, production, trade, prices (the Monthly Energy Review) | `total-energy`, one series per `msn` (`TETCBUS`); search finds a series by name or by its `msn` |
-| 18-month forecasts | `steo`, one series per `seriesId` (`PATCPUSX`); search finds a series by name or by its ID |
+| Short-term forecasts | `steo`, one series per `seriesId` (`PATCPUSX`); search finds a series by name or by its ID |
 
 ## Identifiers
 
@@ -53,15 +53,15 @@ Some routes to know by name, since search does not reach every phrasing (e.g. "n
 - **One route can mix units.** `natural-gas/pri/sum` holds prices (`$/MCF`) and percent-of-deliveries shares (`%`) under different `process` values. Filter to one process, or group by the unit column, before averaging.
 - **When `process-name` and `series-description` disagree, the series wins.** On `natural-gas/pri/sum`, process `VFC` is labelled "Percent Sold to The Residential Consumers" on a row whose series `N3020TX4` is the commercial share.
 - **Null is missing, and zero can mean no activity.** A withheld or unavailable value arrives as `null` (the 2023 Texas wellhead price on `natural-gas/pri/sum`); never report it as 0, and say how many rows were null when a comparison skips them. The transportation sector on `electricity/retail-sales` reports `"0"` for price, sales, revenue, and customers where a state has none (Alaska, 2023), so exclude zero-sales rows before averaging a price.
-- **Projections share a series with history.** `steo` series run months past the current one with no column marking where the forecast begins; split on `period` against the latest observed month. `aeo` and `ieo` are projection routes throughout. Say "forecast" or "projection" when reporting them.
+- **Check the history marker before reporting observations.** `ieo/2023` carries both `HISTORIC` and `PROJECTION` rows. A projection can cover a year that has already ended. On `steo`, where the rows lack that marker, check the latest observed month independently. An unfinished period may contain estimates or forecasts. A completed period alone cannot establish that a value was observed.
 - **Sorting is numeric.** EIA's `sort` orders value columns as numbers despite the string values, so a descending sort with a small `length` answers a top-N question without staging, once the total rows above are filtered out.
 
 ## Workflows
 
-**Time series for one place and sector.** `eia_describe_route` → note the facet value IDs, the frequency ID, and its period format → `eia_query_route` with those filters, `frequency`, `start`/`end` in that format, and `columns` naming only what you need. Page with `offset` / `next_offset` while `next_offset` is present.
+**Time series for one place and sector.** `eia_describe_route` → note the facet value IDs, the frequency ID, and its period format → `eia_query_route` with those filters, `frequency`, `start`/`end` in that format, and `columns` naming only what you need. Use an explicit final period (`2022-12` for the end of a monthly year). A year alone can stop in January on one route and reach December on another. Page with `offset` / `next_offset` while `next_offset` is present.
 
-**Legacy series ID** (`PET.RWTC.W`, `ELEC.PRICE.TX-RES.M`). `eia_search_routes` returns its route, `filter_hint`, `frequency`, and `columns`; pass all four to `eia_query_route`, which needs no describe for that series.
+**Legacy series ID** (`PET.RWTC.W`, `ELEC.PRICE.TX-RES.M`). When EIA resolves the ID, pass the route, `filter_hint` as `filters`, `frequency`, and `columns` to `eia_query_route`. If the lookup fails, an exact series key can still identify several routes. Check the route and frequency in `eia_describe_route` before using a search hit.
 
 **Top N across states or plants.** Describe → filter out total rows (Gates) → `eia_query_route` with `sort` descending on the measure and `length` set to N.
 
-**Comparison or arithmetic across many rows or routes.** Stage the rows: `eia_query_route` with `stage: true` returns a `dataset` name (`df_<id>`). Call `eia_dataframe_describe` with that name for the staged table's columns — hyphens become underscores (`area-name` → `area_name`, `price-units` → `price_units`) — then `eia_dataframe_query` with a read-only SELECT. Values are VARCHAR: `CAST(value AS DOUBLE)` for math and `ORDER BY CAST(...)`. Before trusting a sum or ranking, check that the table's `row_count` from `eia_dataframe_describe` equals the query's `total` (for a stage that started at offset 0); if it is smaller, staging stopped early, and `canvas_preview_note` names the staged row range and the offset to resume from. Tables staged from different routes join by name in one statement (natural-gas `duoarea` to electricity `stateid` as in Identifiers). Staged tables expire; a query that names a table extends it.
+**Comparison or arithmetic across many rows or routes.** Stage the rows: `eia_query_route` with `stage: true` returns a `dataset` name (`df_<id>`). Call `eia_dataframe_describe` with that name for the staged table's columns — hyphens become underscores (`area-name` → `area_name`, `price-units` → `price_units`) — then `eia_dataframe_query` with a read-only SELECT. Cast staged EIA strings with `CAST(value AS DOUBLE)` before doing math or sorting numerically. A SQL result saved with `register_as` keeps its DuckDB types. For a sum or ranking over the entire result, stage from offset 0 and check that `row_count` equals `total`. At a nonzero offset, `offset + row_count = total` covers only the final portion. If staging stops early, `canvas_preview_note` gives the offset to resume from. Tables staged from different routes join by name in one statement (natural-gas `duoarea` to electricity `stateid` as in Identifiers). Staged tables expire; a query that names a table extends it.

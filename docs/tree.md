@@ -1,6 +1,6 @@
 # eia-energy-mcp-server - Directory Structure
 
-Generated on: 2026-11-15 03:01:46
+Generated on: 2026-12-20 01:55:26
 
 ```text
 eia-energy-mcp-server/
@@ -172,6 +172,8 @@ eia-energy-mcp-server/
 │   │   └── eia/
 │   │       ├── balancing-authorities.ts
 │   │       ├── eia-service.ts
+│   │       ├── filter-value-notice.ts
+│   │       ├── fold-search-text.ts
 │   │       ├── period-bounds.ts
 │   │       ├── route-cache.ts
 │   │       ├── series-id.ts
@@ -240,6 +242,7 @@ eia-energy-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
