@@ -86,6 +86,7 @@ import {
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
+import { filterValueNotice } from './filter-value-notice.js';
 import { impossiblePeriod, lacksUtcOffset } from './period-bounds.js';
 import {
   frequenciesOf,
@@ -95,6 +96,7 @@ import {
   getNode,
   type IndexPass,
   type IndexStatus,
+  indexedSeriesKey,
   indexFacetValues,
   indexNamedSeries,
   indexVocabularyFacet,
@@ -1935,9 +1937,17 @@ class EiaApiService {
       ...(appliedColumns && { appliedColumns }),
     };
 
-    // A list never fetched, or one past its refresh time, is not evidence that
-    // a value is missing — EIA may have added it since — and a query never
-    // refreshes a list, so such a list is skipped.
+    if (opts.accumulate && data.length > 0 && offset + data.length < total) {
+      result.accumulated = await this.accumulatePages(
+        normalizedRoute,
+        params,
+        { offset, total, first: data, firstPageMs },
+        ctx,
+        deadlineAt,
+      );
+    }
+
+    // A query never refreshes a list. Only a current, complete one can establish a miss.
     const notices: string[] = [];
     const now = Date.now();
     for (const facet of _routeMetaCache.get(normalizedRoute)?.facets ?? []) {
@@ -1949,48 +1959,10 @@ class EiaApiService {
         submitted === undefined
       )
         continue;
-      const ids = new Set(facet.values.map((v) => v.id));
-      const missing = [...new Set(Array.isArray(submitted) ? submitted : [submitted])].filter(
-        (value) => !ids.has(value),
-      );
-      if (missing.length === 0) continue;
-      /**
-       * A returned row carrying the value under this facet proves it valid
-       * whatever the list says, so the notice never contradicts its own rows.
-       */
-      const carried = new Set(data.map((row) => row[facet.id]));
-      const unmatched = missing.filter((value) => !carried.has(value));
-      if (unmatched.length === 0) continue;
-      const folded = new Map<string, string[]>();
-      for (const id of ids) {
-        const key = id.toLowerCase();
-        const matches = folded.get(key) ?? [];
-        matches.push(id);
-        folded.set(key, matches);
-      }
-      const suggestions = unmatched.flatMap((value) => {
-        const matches = folded.get(value.toLowerCase());
-        return matches
-          ? [
-              `For ${JSON.stringify(value)}, did you mean ${matches.map((id) => JSON.stringify(id)).join(' or ')}?`,
-            ]
-          : [];
-      });
-      notices.push(
-        `Filter ${facet.id} ${unmatched.length === 1 ? 'value' : 'values'} ${unmatched.map((value) => JSON.stringify(value)).join(', ')} ${unmatched.length === 1 ? 'is' : 'are'} not in the complete cached vocabulary.${suggestions.length > 0 ? ` Facet values are case-sensitive; ${suggestions.join(' ')}` : ''} The submitted filter was preserved.`,
-      );
+      const notice = filterValueNotice(facet, submitted, result.accumulated?.rows ?? data);
+      if (notice) notices.push(notice);
     }
-    if (notices.length > 0) result.notices = notices;
-
-    if (opts.accumulate && data.length > 0 && offset + data.length < total) {
-      result.accumulated = await this.accumulatePages(
-        normalizedRoute,
-        params,
-        { offset, total, first: data, firstPageMs },
-        ctx,
-        deadlineAt,
-      );
-    }
+    if (notices.length) result.notices = notices;
 
     return result;
   }
@@ -2209,6 +2181,8 @@ class EiaApiService {
     results: Array<{ entry: SearchResultEntry; score: number }>;
     /** Present when the query is shaped like a series ID: what its lookup came to. */
     seriesId?: SeriesIdLookup;
+    /** The indexed key used for text search after an unsuccessful lookup. */
+    seriesKey?: string;
     status: IndexStatus;
   }> {
     const startedAt = Date.now();
@@ -2230,11 +2204,13 @@ class EiaApiService {
     // One match of lookahead: `searchRoutes` scores and sorts every candidate
     // before it slices, so asking for one more costs nothing and is the only
     // way to tell a search that ended at `limit` from one that was cut there.
-    const ranked = searchRoutes(query, limit + 1);
+    const seriesKey = lookup && indexedSeriesKey(lookup.seriesId);
+    const ranked = searchRoutes(seriesKey ?? query, limit + 1);
     return {
       hasMore: ranked.length > limit,
       results: ranked.slice(0, limit),
       ...(lookup && { seriesId: lookup }),
+      ...(seriesKey && { seriesKey }),
       status: getIndexStatus(),
     };
   }

@@ -37,6 +37,10 @@ describe('parseSeriesId', () => {
     'PET.RWTC',
     'RWTC.W',
     'PET.RWTC.X',
+    'A.B..C.W',
+    'A.B.4.',
+    'A.ı.W',
+    'PET.RWTC.W\n',
     'PET.RWTC.WW',
     'PET..W',
     '.PET.RWTC.W',
@@ -85,6 +89,9 @@ describe('parseSeriesId', () => {
       ['mixed text', (n: number) => `${'§1 x'.repeat(n / 4)}\ny`],
       ['whitespace alone', (n: number) => '  \r\n'.repeat(n / 4)],
       ['a dot run', (n: number) => `${'.'.repeat(n)}M`],
+      ['a final invalid character in a long segment', (n: number) => `X.${'A'.repeat(n)}!.M`],
+      ['a line break after a long segment', (n: number) => `X.${'A'.repeat(n)}\ny.M`],
+      ['line breaks throughout a segment', (n: number) => `X.${'  \r\n'.repeat(n / 4)}.M`],
     ])('stays linear on %s', (_name, shape) => {
       assertLinear(shape);
     });

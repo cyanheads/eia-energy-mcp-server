@@ -290,7 +290,7 @@ describe('searchRoutesTool', () => {
       const text = (blocks[0] as { text: string }).text;
       expect(text).toContain('[leaf]');
       expect(text).toContain('petroleum/pri/gnd');
-      expect(text).toContain('0.120');
+      expect(text).toContain('[leaf] **petroleum/pri/gnd** (score: 0.12)');
     });
 
     it('renders no-results message', () => {

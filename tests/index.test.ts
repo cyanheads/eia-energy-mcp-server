@@ -38,6 +38,7 @@ interface CapturedOptions {
   sessionMode?: string;
   teardown?: () => void | Promise<void>;
   tools: Array<{ name: string }>;
+  usageReporting?: { endpoint: string };
 }
 
 /** Import the entry point with `createApp` stubbed and return the options it was handed. */
@@ -78,6 +79,14 @@ describe('tool registration', IMPORT_TIMEOUT, () => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     _resetServerConfig();
+  });
+
+  it('supplies only the receiver and leaves opt-in to the framework', async () => {
+    vi.stubEnv('MCP_USAGE_REPORTING', undefined);
+    expect((await composedOptions()).usageReporting).toEqual({
+      endpoint: 'https://telemetry.cyanheads.com/v1/reports',
+    });
+    expect(process.env.MCP_USAGE_REPORTING).toBeUndefined();
   });
 
   it.each([

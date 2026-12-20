@@ -245,6 +245,20 @@ describe('searchRoutesTool — additional coverage', () => {
   // ------------------------------------------------------------------
 
   describe('format()', () => {
+    it('renders scores losslessly on either side of the weak-match threshold', async () => {
+      const scores = [0.3594575115328188, 0.72, 0.7200000000000001];
+      const results = ranked(3).map(({ entry }, index) => ({ entry, score: scores[index] }));
+      mockSearch.mockResolvedValue({ results, hasMore: false, status: settled(3) });
+      const result = await runToolContract(searchRoutesTool, { query: 'coal shipments' });
+      expect(result.structuredContent).toMatchObject({
+        results: scores.map((score) => ({ score })),
+      });
+      const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      expect(text).toContain('(score: 0.3594575115328188)');
+      expect(text).toContain('(score: 0.72)');
+      expect(text).toContain('(score: 0.7200000000000001 ⚠ weak match)');
+    });
+
     it('renders filter_hint as eia_query_route call template', () => {
       const result = {
         results: [

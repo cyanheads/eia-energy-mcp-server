@@ -19,8 +19,7 @@ import type { SearchResultEntry } from './types.js';
  */
 const FREQUENCY_CODES = new Set(['A', 'Q', 'M', 'W', 'D', 'H', 'HL', '4']);
 
-/** One dot-separated segment: letters, digits, hyphen, underscore — never empty. */
-const SEGMENT = /^[A-Za-z0-9_-]+$/;
+const INVALID_ID_CHARACTER = /[^A-Za-z0-9_.-]/;
 
 /**
  * The query as the series ID EIA would look up — uppercased, since EIA answers
@@ -30,10 +29,13 @@ const SEGMENT = /^[A-Za-z0-9_-]+$/;
  * lookup is what tells them apart.
  */
 export function parseSeriesId(query: string): string | undefined {
-  const segments = query.split('.');
-  if (segments.length < 3) return;
-  if (!FREQUENCY_CODES.has((segments.at(-1) ?? '').toUpperCase())) return;
-  if (!segments.every((segment) => SEGMENT.test(segment))) return;
+  // Search text is unbounded. Check the separators without allocating every segment.
+  const first = query.indexOf('.');
+  if (first <= 0) return;
+  const last = query.lastIndexOf('.');
+  if (last === first || query.includes('..')) return;
+  if (!FREQUENCY_CODES.has(query.slice(last + 1).toUpperCase())) return;
+  if (INVALID_ID_CHARACTER.test(query)) return;
   return query.toUpperCase();
 }
 

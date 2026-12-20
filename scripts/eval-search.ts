@@ -36,6 +36,7 @@
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { WEAK_MATCH_SCORE } from '../src/mcp-server/tools/definitions/search-routes.tool.js';
 import {
@@ -92,6 +93,10 @@ function parseArgs(argv: string[]): {
 async function loadCorpus(corpus: string | undefined, snapshot: string | undefined): Promise<void> {
   if (corpus) {
     const entries = JSON.parse(readFileSync(corpus, 'utf8')) as SearchIndexEntry[];
+    // Older snapshots predate indexing the bare series key.
+    for (const entry of entries) {
+      if (entry.filter_hint?.series && !entry.terms) entry.terms = [entry.filter_hint.series];
+    }
     initRouteCache([], entries);
     console.log(`Replaying corpus snapshot ${corpus} — ${entries.length} entries`);
     return;
@@ -124,11 +129,18 @@ async function loadCorpus(corpus: string | undefined, snapshot: string | undefin
 
 function run(entry: BatteryQuery, mode: Mode, limit: number): Outcome {
   const results = searchRoutes(entry.query, limit, mode);
-  const hitRank = entry.route ? results.findIndex((r) => r.entry.route === entry.route) : -1;
+  const hitRank = results.findIndex(
+    ({ entry: hit }) =>
+      hit.route === entry.route &&
+      (entry.filter === undefined || isDeepStrictEqual(hit.filter_hint ?? null, entry.filter)),
+  );
+  const top = results[0]?.entry;
   return {
     hitRank,
     hitScore: hitRank === -1 ? undefined : results[hitRank]?.score,
-    topRoute: results[0]?.entry.route ?? '—',
+    topRoute: top
+      ? `${top.route}${top.filter_hint ? ` ${JSON.stringify(top.filter_hint)}` : ''}`
+      : '—',
     topScore: results[0]?.score ?? 1,
   };
 }

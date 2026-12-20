@@ -231,7 +231,7 @@ export interface SearchIndexEntry {
   /**
    * Short strings the entry is also searched by — the data-column aliases of a
    * leaf's route entry ("Nameplate Capacity"), a named series' ID (STEO and
-   * SEDS `seriesId`, MER `msn`), and a balancing-authority value's code and
+   * SEDS `seriesId`, MER `msn`), a `series` facet key, and a balancing-authority value's code and
    * ISO/RTO acronyms (`ERCO`, `ERCOT`). Fuse scores each string on its own, so
    * a match is not buried by the position penalty that a code or alias
    * appended to `description` takes, and it is the entry's own match, never

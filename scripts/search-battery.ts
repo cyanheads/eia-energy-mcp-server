@@ -13,15 +13,15 @@
  *
  * A query is on-target when a route genuinely carries the data it asks for,
  * verified against the live taxonomy — not when it merely sounds plausible. An
- * expectation is a route path; a result satisfies it when its `route` matches,
- * whether the hit is the route entry itself or one of the facet values that
- * points back at it with a `filter_hint`.
+ * expectation names a route and optionally the exact filter it must carry.
  *
  * @module scripts/search-battery
  */
 
 /** A query paired with what the corpus should — or should not — answer with. */
 export interface BatteryQuery {
+  /** null requires the route itself. Omit to accept any hit on the route. */
+  filter?: Record<string, string> | null;
   /** Why this query is in the battery. */
   note: string;
   query: string;
@@ -37,7 +37,7 @@ export interface BatteryQuery {
  * SEDS series, which a candidate-gate change must leave standing. Then come the
  * four benchmarks the warm-time `series`, `product`, and `respondent` targets
  * index, and a route named by the title words those targets' entries repeat
- * (#78). The last ten reach their route only through what the route-tree text
+ * (#78). Other queries reach their route only through what the route-tree text
  * leaves out: three measures named by a data column's alias (#97), a Monthly
  * Energy Review series by name and by ID (#103), two balancing authorities by
  * the ISO/RTO acronym no EIA text carries (#102), and a STEO and a SEDS series
@@ -62,7 +62,7 @@ export const ON_TARGET: readonly BatteryQuery[] = [
   {
     query: 'natural gas emissions commercial sector',
     route: 'co2-emissions/co2-emissions-aggregates',
-    note: 'Multi-term across fuel, metric, and sector on a route exposing all three. EIA marks the route deprecated in favor of seds but still serves it, and it ranks first; the SEDS series answering this query (NNCCE) is not reached by it, so retargeting to seds would score a miss.',
+    note: 'EIA still serves this deprecated route with separate fuel and sector filters. The equivalent SEDS series (NNCCE) is a different search target.',
   },
   {
     query: 'solar capacity by state',
@@ -72,7 +72,7 @@ export const ON_TARGET: readonly BatteryQuery[] = [
   {
     query: 'gasoline retail prices',
     route: 'petroleum/pri/gnd',
-    note: "The tool description's own example — the phrase gate already reaches it.",
+    note: 'Reordered fuel and measure on a weekly route.',
   },
   {
     query: 'electricity retail sales by state',
@@ -194,6 +194,48 @@ export const ON_TARGET: readonly BatteryQuery[] = [
     route: 'seds',
     note: 'A five-character SEDS series ID ("Motor gasoline total consumption"); MER MGTCBUS answered it before SEDS entries carried their IDs in terms (#107). Short IDs are where an ID term could fuzzy-match an unrelated query, which the off-target battery measures.',
   },
+  ...['gasoline retail price', 'diesel retail price', 'retail gasoline prices weekly'].map(
+    (query) => ({
+      query,
+      route: 'petroleum/pri/gnd',
+      filter: null,
+      note: 'The weekly route itself, ahead of most regional series.',
+    }),
+  ),
+  {
+    query: 'Midwest diesel retail price',
+    route: 'petroleum/pri/gnd',
+    filter: { series: 'EMD_EPD2D_PTE_R20_DPG' },
+    note: 'Specific region and fuel.',
+  },
+  ...['LNG exports by point of exit', 'natural gas exports by point of exit'].map((query) => ({
+    query,
+    route: 'natural-gas/move/poe2',
+    filter: null,
+    note: 'Exit and exports distinguish this from imports.',
+  })),
+  ...['U.S. crude oil production', 'US crude oil production', 'crude oil production U.S.'].map(
+    (query) => ({
+      query,
+      route: 'steo',
+      filter: { seriesId: 'COPRPUS' },
+      note: 'Country abbreviation and term order.',
+    }),
+  ),
+  ...(
+    [
+      ['RWTC', 'petroleum/pri/spt'],
+      ['RNGWHHD', 'natural-gas/pri/fut'],
+      ['EMM_EPMR_PTE_NUS_DPG', 'petroleum/pri/gnd'],
+      ['W_EPC0_SAX_YCUOK_MBBL', 'petroleum/sum/sndw'],
+      ['W_EPC0_SAX_YCUOK_MBBL', 'petroleum/stoc/wstk'],
+    ] as const
+  ).map(([query, route]) => ({
+    query,
+    route,
+    filter: { series: query },
+    note: `Bare series key on ${route}`,
+  })),
 ];
 
 /**

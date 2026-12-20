@@ -72,14 +72,10 @@ const SEARCH_RESULT_CAP = 30;
  * Adding the STEO and SEDS series IDs to `terms` left both cluster ends where
  * they were, with the two battery ID queries at 0.038.
  *
- * One case falls on the wrong side, and it does not move by choosing a
- * different number — it sits above every off-target score, so any threshold
- * that clears it stops flagging noise. `recoverable reserves` scores 0.8465 on
- * the route whose description contains that exact phrase, and is labelled weak.
- * Fuse penalizes a match this far into a long description, and scoring the
- * terms separately does not help because each term is buried just as deep. This
- * is the benign direction: the caller is told to try again on an answer that
- * was in fact good.
+ * Ignoring position in the term pass recovers `recoverable reserves` at
+ * 0.5081, versus 0.8465 as a phrase late in the route description. The
+ * separate term threshold matters: allowing 40% edits anywhere in a field
+ * makes `stock options` a confident match on an unrelated MER series.
  *
  * The number this replaced (0.9) was miscalibrated independently of the
  * tokenized path. The battery's own off-target queries understate it — they
@@ -106,7 +102,7 @@ export const WEAK_MATCH_SCORE = 0.72;
 export const searchRoutesTool = tool('eia_search_routes', {
   title: 'Search EIA Routes',
   description:
-    'Fuzzy text search across route names, descriptions, category labels, and the names of the data columns a route publishes. Resolves natural-language queries like "electricity retail sales by state" or "natural gas imports" to matching route paths, and a measure named only by its column — "nameplate capacity", "gross generation" — to the route that publishes it. Multi-term queries are also matched term by term, so combining a commodity, a metric, and a sector — "electricity price residential", "coal generation industrial sector" — reaches the route carrying that data even when no single entry reads like the whole phrase. A query spelling the end of a route path in words — "retail sales" for electricity/retail-sales — ranks that route first. STEO, SEDS, and Monthly Energy Review (total-energy) series names are indexed so queries like "crude oil production forecast", "motor gasoline total consumption", or "primary energy consumption total" also resolve — a series also by its ID, such as "PATCPUSX", "MGTCB", or "TETCBUS" — and so are facet values, so a fuel type or sector term like "wind" or "anthracite coal" resolves to the route that exposes it, with filter_hint carrying the filter to pass on. That includes the series and product names of the daily and weekly petroleum and natural-gas routes and the RTO balancing authorities, so benchmarks like "Henry Hub", "WTI crude spot price", "Cushing", or "Electric Reliability Council of Texas" resolve before any describe; a balancing authority also answers to its EIA code or its ISO/RTO acronym ("ERCO", "ERCOT", "CAISO", "SPP"). A legacy APIv1 series ID as the EIA website and Excel add-in write them — "PET.RWTC.W", "ELEC.PRICE.TX-RES.M" — is resolved through the EIA series lookup into one result with its route, filter_hint, frequency, and columns, ready for eia_query_route, without waiting on the index. Results include isLeaf so you know whether to browse further or query directly. Results with score > 0.72 are weak matches — try a more specific query or use eia_browse_routes to explore the taxonomy. The first call after server start waits 20-40s while the index warms, and at most 45s; later calls answer from the built index. Check indexComplete before reading anything into a short or empty result set.',
+    'Fuzzy text search across route names, descriptions, category labels, and the names of the data columns a route publishes. Resolves natural-language queries like "electricity retail sales by state" or "natural gas imports" to matching route paths, and a measure named only by its column — "nameplate capacity", "gross generation" — to the route that publishes it. Comparison folds accents, quote and dash variants, repeated whitespace, and U.S. to US. Multi-term queries also match terms anywhere in a field, so combining a commodity, a metric, and a sector — "electricity price residential", "coal generation industrial sector" — reaches the route carrying that data even when no single entry reads like the whole phrase. A query spelling the end of a route path in words — "retail sales" for electricity/retail-sales — ranks that route first. STEO, SEDS, and Monthly Energy Review (total-energy) series names are indexed so queries like "crude oil production forecast", "motor gasoline total consumption", or "primary energy consumption total" also resolve — a series also by its ID, such as "PATCPUSX", "MGTCB", or "TETCBUS" — and so are facet values, so a fuel type or sector term like "wind" or "anthracite coal" resolves to the route that exposes it, with filter_hint carrying the filter to pass on. That includes the series and product names of the daily and weekly petroleum and natural-gas routes and the RTO balancing authorities, so benchmarks like "Henry Hub", "WTI crude spot price", "Cushing", or "Electric Reliability Council of Texas" resolve before any describe; a balancing authority also answers to its EIA code or its ISO/RTO acronym ("ERCO", "ERCOT", "CAISO", "SPP"). A legacy APIv1 series ID as the EIA website and Excel add-in write them — "PET.RWTC.W", "ELEC.PRICE.TX-RES.M" — is resolved through the EIA series lookup into one result with its route, filter_hint, frequency, and columns, ready for eia_query_route, without waiting on the index. Bare series keys like RWTC return all matching routes before fuzzy hits. When a three-part lookup fails, an indexed middle key supplies text results without inferring frequency or columns. Results include isLeaf so you know whether to browse further or query directly. Results with score > 0.72 are weak matches — try a more specific query or use eia_browse_routes to explore the taxonomy. The first call after server start waits 20-40s while the index warms, and at most 45s; later calls answer from the built index. Check indexComplete before reading anything into a short or empty result set.',
   annotations: { readOnlyHint: true, openWorldHint: false },
 
   input: z.object({
@@ -265,7 +261,11 @@ export const searchRoutesTool = tool('eia_search_routes', {
     const service = getEiaApiService();
     const limit = clampCount(ctx, 'eia_search_routes', 'limit', input.limit, SEARCH_RESULT_CAP);
     const cap = limit.applied;
-    const { results, hasMore, seriesId, status } = await service.search(input.query, cap, ctx);
+    const { results, hasMore, seriesId, seriesKey, status } = await service.search(
+      input.query,
+      cap,
+      ctx,
+    );
 
     const gaps = [...status.incompleteRoutes, ...status.pendingPasses];
     const searched = input.query.slice(0, MAX_SEARCHED_QUERY_LENGTH);
@@ -299,7 +299,7 @@ export const searchRoutesTool = tool('eia_search_routes', {
           : `Resolved APIv1 series ID ${seriesId.seriesId} to route ${seriesId.entry.route} through EIA's series lookup; pass filter_hint, frequency, and columns to eia_query_route.`;
         break;
       case 'unrecognized':
-        seriesIdNotice = `${seriesId.seriesId} has the shape of an APIv1 series ID, but EIA does not recognize it; these are text-search results for "${searched}".`;
+        seriesIdNotice = `${seriesId.seriesId} has the shape of an APIv1 series ID, but EIA does not recognize it; these are text-search results for "${seriesKey ?? searched}".`;
         break;
       case 'failed':
         seriesIdNotice = `${seriesId.seriesId} has the shape of an APIv1 series ID, but looking it up failed${seriesId.reason ? ` (${seriesId.reason})` : ''}; these are text-search results${seriesId.retryable ? ' — retry to resolve the ID' : ''}.`;
@@ -311,6 +311,8 @@ export const searchRoutesTool = tool('eia_search_routes', {
         ? `Only the first ${MAX_SEARCHED_QUERY_LENGTH} characters of the query were searched.`
         : undefined,
       seriesIdNotice,
+      seriesKey &&
+        `Matched the indexed series key "${seriesKey}". Frequency and columns are unknown.`,
       resultsNotice,
     ]
       .filter(Boolean)
@@ -345,7 +347,7 @@ export const searchRoutesTool = tool('eia_search_routes', {
     for (const r of result.results) {
       const tag = r.isLeaf ? '[leaf]' : '[cat]';
       const weakMatch = r.score > WEAK_MATCH_SCORE ? ' ⚠ weak match' : '';
-      lines.push(`${tag} **${r.route}** (score: ${r.score.toFixed(3)}${weakMatch})`);
+      lines.push(`${tag} **${r.route}** (score: ${r.score}${weakMatch})`);
       lines.push(`  ${r.name}`);
       if (r.description) lines.push(`  ${r.description}`);
       // Every argument is written as JSON, so the line runs as a call verbatim.

@@ -21,7 +21,7 @@
  * re-fetched. `getIndexStatus().complete` is what lets a caller tell a ranking
  * computed over the whole corpus from one computed over part of it.
  *
- * Search runs two candidate gates over that one index. Fuse matches a query as a
+ * Search runs two candidate gates over that corpus. Fuse matches a query as a
  * single approximate contiguous run, which answers "does this entry read like
  * the query" and nothing else — a question no entry can answer for
  * "electricity price residential", because no route's text contains that run
@@ -36,6 +36,7 @@
 
 import Fuse, { type IFuseOptions } from 'fuse.js';
 import { balancingAuthorityAcronyms } from './balancing-authorities.js';
+import { foldSearchText } from './fold-search-text.js';
 import type { Facet, RawFrequency, RawRouteNode, SearchIndexEntry } from './types.js';
 
 /**
@@ -87,18 +88,18 @@ export interface IndexStatus {
 interface CacheState {
   /** Entries appended after the tree — named series and facet values. */
   appendedEntries: SearchIndexEntry[];
-  /** The exact array `fuseIndex` was built over — a Fuse `refIndex` indexes it. */
+  /** The original entries in Fuse `refIndex` order. */
   entries: SearchIndexEntry[];
-  /** Fuse.js index built over routes + named series + facet values. */
-  fuseIndex: Fuse<SearchIndexEntry>;
   /** Route paths whose warm-time metadata fetch failed — subtrees unknown. */
   incompleteRoutes: Set<string>;
   /** Identity of every indexed entry, so repeat appends are no-ops. */
   indexedKeys: Set<string>;
+  /** Build comparison fields once on demand, not after each facet arrives. */
+  indexes: ReturnType<typeof buildIndexes> | undefined;
   /** Flat map of route path → raw node (all nodes in the tree). */
   nodeMap: Map<string, RawRouteNode>;
   /**
-   * Rankings `searchRoutes` computed against the current `fuseIndex`, keyed by
+   * Rankings `searchRoutes` computed against the current indexes, keyed by
    * mode, limit, and query, least recently used first; emptied by every
    * `reindex`. Each packs its results as `[refIndex, score, …]`.
    */
@@ -107,6 +108,8 @@ interface CacheState {
   resultMemoBytes: number;
   /** Entries derived from the route tree, rebuilt whenever the tree changes. */
   routeEntries: SearchIndexEntry[];
+  /** Every facet carrying the same series key must tie ahead of fuzzy matches. */
+  seriesRefs: Map<string, number[]>;
   /** Index-widening passes that have landed in full. */
   settledPasses: Set<IndexPass>;
 }
@@ -323,7 +326,7 @@ function buildEntries(nodeMap: Map<string, RawRouteNode>): SearchIndexEntry[] {
  * route once per route.
  *
  * `terms` holds short strings an entry is also searched by (data-column aliases,
- * STEO, SEDS, and MER series IDs, balancing-authority codes and ISO/RTO
+ * series keys and STEO, SEDS, and MER series IDs, balancing-authority codes and ISO/RTO
  * acronyms). Fuse penalizes a match by how far into a field it starts
  * (default `location` 0, `distance` 100), so text appended to `description`
  * changes nothing — "Gross Generation" at the end of a description never
@@ -331,9 +334,8 @@ function buildEntries(nodeMap: Map<string, RawRouteNode>): SearchIndexEntry[] {
  * The weight is the measured trade: at 0.5 every alias query lands its route
  * first; at 1.0 the off-target `stock options` turned confident (0.669) on the
  * aliases of `electricity/electric-power-operational-data` ("Stocks of Fuel").
- * Fuse multiplies together the score of every string that matched, so a route
- * with many aliases answering one query (the 35 of
- * `electricity/state-electricity-profiles/summary`) outscores a route with one.
+ * The phrase index scores each alias separately. The term index groups a
+ * route's aliases so a word repeated across columns earns only one match.
  */
 const FUSE_OPTIONS: IFuseOptions<SearchIndexEntry> = {
   keys: [
@@ -359,16 +361,61 @@ function collectIncompleteRoutes(nodeMap: Map<string, RawRouteNode>): Set<string
 }
 
 /**
- * Rebuild the Fuse index over the current entry set, route entries first. No
+ * Build comparison fields over the current entry set, route entries first. No
  * ranking reads this order — `searchRoutes` breaks score ties on entry identity
  * (`compareRanked`) — so a subtree `replaceNode` re-inserted last, or facet
  * values appended in whatever order their fetches landed, move nothing.
  */
+function buildIndexes(allEntries: SearchIndexEntry[]) {
+  const folded = allEntries.map((entry) => ({
+    ...entry,
+    name: foldSearchText(entry.name),
+    description: foldSearchText(entry.description),
+    route: foldSearchText(entry.route),
+    category: entry.category && foldSearchText(entry.category),
+    ...(entry.terms && { terms: entry.terms.map(foldSearchText) }),
+  }));
+  /**
+   * Fuse multiplies scores across matching fields. Avoid counting the route
+   * twice in a facet description, the series name twice in a generated label,
+   * or a measure once per column. Only the phrase index needs each column
+   * alias to start at position zero.
+   */
+  const distinct = folded.map((entry) => {
+    if (entry.filter_hint?.series) return { ...entry, description: '' };
+    if (entry.filter_hint?.seriesId || entry.filter_hint?.msn)
+      return { ...entry, description: entry.description.replace(entry.name, '') };
+    if (entry.filter_hint)
+      return { ...entry, description: entry.description.replace(`(${entry.route})`, '') };
+    if (entry.terms) return { ...entry, terms: [entry.terms.join(' ')] };
+    return entry;
+  });
+  return {
+    phrase: new Fuse<SearchIndexEntry>(folded, { ...FUSE_OPTIONS, includeMatches: false }),
+    terms: new Fuse<SearchIndexEntry>(distinct, {
+      ...FUSE_OPTIONS,
+      // One edit per five letters permits singular/plural pairs without
+      // making "stock options" a confident result on the broader field scan.
+      threshold: 0.2,
+      ignoreLocation: true,
+    }),
+  };
+}
+
 function reindex(cache: CacheState): void {
   const allEntries = [...cache.routeEntries, ...cache.appendedEntries];
   cache.entries = allEntries;
-  cache.fuseIndex = new Fuse(allEntries, FUSE_OPTIONS);
+  cache.indexes = undefined;
   cache.indexedKeys = new Set(allEntries.map(entryKey));
+  cache.seriesRefs.clear();
+  for (const [ref, entry] of allEntries.entries()) {
+    const series = entry.filter_hint?.series;
+    if (!series) continue;
+    const key = series.toLowerCase();
+    const refs = cache.seriesRefs.get(key);
+    if (refs) refs.push(ref);
+    else cache.seriesRefs.set(key, [ref]);
+  }
   cache.resultMemo = new Map();
   cache.resultMemoBytes = 0;
 }
@@ -387,9 +434,10 @@ export function initRouteCache(
   const cache: CacheState = {
     appendedEntries: [...appendedEntries],
     entries: [],
-    fuseIndex: new Fuse<SearchIndexEntry>([], FUSE_OPTIONS),
+    indexes: undefined,
     incompleteRoutes: collectIncompleteRoutes(nodeMap),
     indexedKeys: new Set(),
+    seriesRefs: new Map(),
     nodeMap,
     resultMemo: new Map(),
     resultMemoBytes: 0,
@@ -591,8 +639,8 @@ function minMatchedTerms(termCount: number): number {
 
 /**
  * Length at or below which a query term must appear verbatim before the term
- * path counts an entry as matching it. `FUSE_OPTIONS.threshold` admits a
- * one-edit match on any pattern this short, and a token this short has a large
+ * path counts an entry as matching it. Even if the term threshold is
+ * loosened, this guards tokens with a large
  * one-edit neighbourhood: measured over the live 5,459-entry corpus, `cat`
  * fuzzy-matches 1,834 entries against the 49 that carry it, and `food` reaches
  * `Wood`. Such a match satisfies the matched-term floor while carrying none of
@@ -610,11 +658,11 @@ const VERBATIM_TERM_LENGTH = 4;
 /** True when an entry's searchable text carries the term as written. */
 function carriesTerm(entry: SearchIndexEntry, term: string): boolean {
   return (
-    entry.name.toLowerCase().includes(term) ||
-    entry.description.toLowerCase().includes(term) ||
-    entry.route.toLowerCase().includes(term) ||
-    (entry.category?.toLowerCase().includes(term) ?? false) ||
-    (entry.terms?.some((t) => t.toLowerCase().includes(term)) ?? false)
+    entry.name.includes(term) ||
+    entry.description.includes(term) ||
+    entry.route.includes(term) ||
+    (entry.category?.includes(term) ?? false) ||
+    (entry.terms?.some((t) => t.includes(term)) ?? false)
   );
 }
 
@@ -654,19 +702,22 @@ function carriesTerm(entry: SearchIndexEntry, term: string): boolean {
  *   corpus on one edit, which clears both admission rules without carrying the
  *   concept.
  */
-function tokenizedScores(cache: CacheState, terms: string[]): Map<number, number> {
-  const corpusSize = cache.entries.length;
+function tokenizedScores(index: Fuse<SearchIndexEntry>, terms: string[]): Map<number, number> {
+  const corpusSize = index.getIndex().size();
+  /** Inherited matches add context. Only an entry's own words distinguish its facet value. */
+  const candidates = new Set<number>();
   const perTerm = terms.map((term) => {
     const requireVerbatim = term.length <= VERBATIM_TERM_LENGTH;
     const hits = new Map<number, number>();
     const documents = new Set<string>();
-    for (const result of cache.fuseIndex.search(term)) {
-      const entry = cache.entries[result.refIndex] as SearchIndexEntry;
+    for (const result of index.search(term)) {
+      const entry = result.item;
       if (requireVerbatim && !carriesTerm(entry, term)) continue;
       hits.set(result.refIndex, result.score ?? 1);
       const inherited =
         entry.filter_hint !== undefined &&
         !result.matches?.some((m) => m.key === 'name' || m.key === 'terms');
+      if (!inherited) candidates.add(result.refIndex);
       documents.add(inherited ? `route\u0000${entry.route}` : `entry\u0000${result.refIndex}`);
     }
     return { hits, weight: Math.log((corpusSize + 1) / (documents.size + 1)) };
@@ -679,14 +730,10 @@ function tokenizedScores(cache: CacheState, terms: string[]): Map<number, number
   const bar = coverageBar(terms.length);
   const minMatched = minMatchedTerms(terms.length);
   const scores = new Map<number, number>();
-  const candidates = new Set<number>();
-  for (const { hits } of perTerm) {
-    for (const ref of hits.keys()) candidates.add(ref);
-  }
-
   for (const ref of candidates) {
     let matched = 0;
     let matchedWeight = 0;
+    let strongestWeight = 0;
     let quality = 1;
     for (const { hits, weight } of perTerm) {
       const termScore = hits.get(ref);
@@ -696,10 +743,23 @@ function tokenizedScores(cache: CacheState, terms: string[]): Map<number, number
       } else {
         matched++;
         matchedWeight += weight;
+        strongestWeight = Math.max(strongestWeight, weight);
         quality *= (1 - termScore) ** share;
       }
     }
     if (matched >= minMatched && matchedWeight / totalWeight >= bar) {
+      /**
+       * One rare word can clear the two-term bar almost on its own. If it
+       * accounts for that much of the match and the remaining hits weigh
+       * less than the missing words, count the context as unmatched. This
+       * keeps a sales-volume title weak for a request about import volumes.
+       */
+      if (
+        strongestWeight >= coverageBar(2) * matchedWeight &&
+        matchedWeight - strongestWeight < totalWeight - matchedWeight
+      ) {
+        quality *= UNMATCHED_TERM_QUALITY;
+      }
       scores.set(ref, 1 - quality);
     }
   }
@@ -758,7 +818,8 @@ export const MAX_SEARCHED_QUERY_LENGTH = 256;
  * phrase path answers "this entry reads like your query", the term path answers
  * "this entry covers your query's concepts", and a query only needs one to be
  * true. A single-term query has nothing to tokenize, so it takes the phrase path
- * alone and scores exactly as Fuse scores it. A query that spells the end of a
+ * alone unless it names an indexed series key, whose entries score 0.
+ * A query that spells the end of a
  * route's path scores that route entry 0 (`routePathMatches`).
  *
  * `mode` is what `scripts/eval-search.ts` measures the gate's contribution
@@ -778,7 +839,8 @@ export function searchRoutes(
   const cache = _cache;
   if (!cache) return [];
 
-  const searched = query.slice(0, MAX_SEARCHED_QUERY_LENGTH);
+  const searched = foldSearchText(query.slice(0, MAX_SEARCHED_QUERY_LENGTH));
+  if (!searched) return [];
   const key = `${mode}\u0000${limit}\u0000${searched}`;
   let ranking = cache.resultMemo.get(key);
   if (ranking) {
@@ -836,6 +898,13 @@ function rememberRanking(cache: CacheState, key: string, ranking: Float64Array):
   cache.resultMemoBytes += bytes;
 }
 
+/** A failed APIv1 lookup can still name an indexed series. Leave multi-part IDs intact. */
+export function indexedSeriesKey(seriesId: string): string | undefined {
+  const parts = seriesId.split('.', 4);
+  const key = parts[1];
+  return parts.length === 3 && key && _cache?.seriesRefs.has(key.toLowerCase()) ? key : undefined;
+}
+
 /** Score the query against the index and pack the best `limit` as `[refIndex, score, …]`. */
 function rankQuery(
   cache: CacheState,
@@ -844,18 +913,21 @@ function rankQuery(
   mode: 'combined' | 'phrase',
 ): Float64Array {
   const scores = new Map<number, number>();
-  for (const result of cache.fuseIndex.search(query)) {
+  cache.indexes ??= buildIndexes(cache.entries);
+  const indexes = cache.indexes;
+  for (const result of indexes.phrase.search(query)) {
     scores.set(result.refIndex, result.score ?? 1);
   }
 
   if (mode === 'combined') {
     const terms = tokenizeQuery(query);
     if (terms.length > 1) {
-      for (const [ref, score] of tokenizedScores(cache, terms)) {
+      for (const [ref, score] of tokenizedScores(indexes.terms, terms)) {
         if (score < (scores.get(ref) ?? Number.POSITIVE_INFINITY)) scores.set(ref, score);
       }
     }
     for (const ref of routePathMatches(cache, query)) scores.set(ref, 0);
+    for (const ref of cache.seriesRefs.get(query) ?? []) scores.set(ref, 0);
   }
 
   const best = [...scores]
@@ -904,7 +976,7 @@ export function getIndexEntries(): readonly SearchIndexEntry[] {
 /**
  * Append entries to an already-initialized cache, skipping any already indexed.
  * Returns how many were added; the Fuse index is rebuilt only when that is
- * non-zero. Used by both post-warm entry classes — named series and facet
+ * non-zero, on the next search. Used by both post-warm entry classes — named series and facet
  * values — which arrive after `initRouteCache` and can overlap each other.
  */
 export function addEntriesToIndex(entries: SearchIndexEntry[]): number {
@@ -962,6 +1034,7 @@ function facetValueEntries(cache: CacheState, route: string, facet: Facet): Sear
     isLeaf: true,
     category,
     filter_hint: { [facet.id]: value.id },
+    ...(facet.id === 'series' && { terms: [value.id] }),
     ...(acronyms && { terms: [...new Set([value.id, ...(acronyms.get(value.id) ?? [])])] }),
   }));
 }

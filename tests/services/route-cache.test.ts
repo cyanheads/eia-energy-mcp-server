@@ -5,7 +5,7 @@
 
 import { readFileSync } from 'node:fs';
 import Fuse from 'fuse.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WEAK_MATCH_SCORE } from '@/mcp-server/tools/definitions/search-routes.tool.js';
 import { balancingAuthorityAcronyms } from '@/services/eia/balancing-authorities.js';
 import {
@@ -29,6 +29,117 @@ import {
   searchRoutes,
 } from '@/services/eia/route-cache.js';
 import type { Facet, RawRouteNode, SearchIndexEntry } from '@/services/eia/types.js';
+
+describe('search comparison', () => {
+  afterEach(_resetRouteCache);
+
+  it('finds a late phrase in either order without moving the phrase gate', () => {
+    initRouteCache(
+      [
+        { id: 'poe2', name: 'U.S. Natural Gas Exports and Re-Exports by Point of Exit' },
+        { id: 'other', name: 'Other' },
+      ],
+      [],
+    );
+    expect(searchRoutes('point exit', 10, 'phrase')).toEqual([]);
+    expect(searchRoutes('exit point', 10)[0]?.entry.route).toBe('poe2');
+  });
+
+  it('distinguishes a national route from regional, import and forecast series', () => {
+    initRouteCache(
+      [],
+      [
+        {
+          route: 'natural-gas/move/poe2',
+          name: 'U.S. Natural Gas Exports and Re-Exports by Point of Exit',
+          category: 'natural-gas',
+          description: 'EIA natural gas survey data',
+          isLeaf: true,
+        },
+        {
+          route: 'natural-gas/move/poe1',
+          name: 'U.S. Natural Gas Imports by Point of Entry',
+          category: 'natural-gas',
+          description: 'EIA natural gas survey data',
+          isLeaf: true,
+        },
+        {
+          route: 'petroleum/pri/gnd',
+          name: 'Weekly Retail Gasoline and Diesel Prices',
+          category: 'petroleum',
+          description: 'EIA petroleum gas survey data',
+          isLeaf: true,
+        },
+      ],
+    );
+    indexNamedSeries('steo_series', [
+      { id: 'COPRPUS', name: 'U.S. Crude Oil Production' },
+      { id: 'MGRARUS', name: 'Gasoline Regular Grade Retail Price Incl Taxes, U.S. Average' },
+    ]);
+    indexVocabularyFacet('petroleum/pri/gnd', {
+      id: 'series',
+      description: 'Series',
+      values: [
+        {
+          id: 'EMD_EPD2D_PTE_R20_DPG',
+          name: 'Midwest No 2 Diesel Retail Prices (Dollars per Gallon)',
+        },
+        {
+          id: 'EMD_EPD2D_PTE_NUS_DPG',
+          name: 'U.S. No 2 Diesel Retail Prices (Dollars per Gallon)',
+        },
+      ],
+    });
+    for (const q of ['gasoline retail price', 'diesel retail price']) {
+      expect(
+        searchRoutes(q, 10).some(
+          ({ entry }) => entry.route === 'petroleum/pri/gnd' && !entry.filter_hint,
+        ),
+      ).toBe(true);
+    }
+    expect(searchRoutes('Midwest diesel retail price', 1)[0]?.entry.filter_hint).toEqual({
+      series: 'EMD_EPD2D_PTE_R20_DPG',
+    });
+    for (const q of ['LNG exports by point of exit', 'natural gas exports by point of exit'])
+      expect(searchRoutes(q, 1)[0]?.entry.route).toBe('natural-gas/move/poe2');
+    for (const q of [
+      'crude oil production U.S.',
+      'US crude oil production',
+      'U.S. crude oil production',
+    ])
+      expect(searchRoutes(q, 1)[0]?.entry.filter_hint).toEqual({ seriesId: 'COPRPUS' });
+  });
+
+  it('indexes each shared series key from both warm and describe', () => {
+    initRouteCache([], []);
+    const facet = {
+      id: 'series',
+      description: 'Series',
+      values: [{ id: 'W_EPC0_SAX_YCUOK_MBBL', name: 'Cushing' }],
+    };
+    indexVocabularyFacet('petroleum/sum/sndw', facet);
+    indexFacetValues('petroleum/stoc/wstk', [facet]);
+    expect(
+      searchRoutes('w_epc0_sax_ycuok_mbbl', 2).map((r) => [r.entry.route, r.entry.filter_hint]),
+    ).toEqual([
+      ['petroleum/stoc/wstk', { series: 'W_EPC0_SAX_YCUOK_MBBL' }],
+      ['petroleum/sum/sndw', { series: 'W_EPC0_SAX_YCUOK_MBBL' }],
+    ]);
+  });
+
+  it('folds indexed text and queries without changing results', () => {
+    initRouteCache([], []);
+    const name = 'U.S. Côte d’Ivoire';
+    indexFacetValues('international', [
+      { id: 'country', description: 'Country', values: [{ id: 'CIV', name }] },
+    ]);
+    for (const mode of ['combined', 'phrase'] as const) {
+      expect(searchRoutes(name, 1, mode)[0]?.entry.name).toBe(name);
+      expect(searchRoutes("US  Cote d'Ivoire", 1, mode)).toEqual(searchRoutes(name, 1, mode));
+      expect(searchRoutes('\u0301', 1, mode)).toEqual([]);
+    }
+  });
+});
 
 const SAMPLE_TREE: RawRouteNode[] = [
   {
@@ -885,6 +996,7 @@ describe('route-cache', () => {
         isLeaf: true,
         category: 'petroleum',
         filter_hint: { series: 'EMM_EPMR_PTE_NUS_DPG' },
+        terms: ['EMM_EPMR_PTE_NUS_DPG'],
       });
     });
 
@@ -1494,7 +1606,7 @@ describe('weak-match calibration against the live Fuse scale', () => {
   it('scores the description-advertised query below the weak-match threshold', () => {
     const [top] = searchRoutes('electricity retail sales by state', 5);
     expect(top?.entry.route).toBe('electricity/retail-sales');
-    expect(top?.score).toBeCloseTo(0.5622, 4);
+    expect(top?.score).toBeCloseTo(0.2692, 4);
     expect(top?.score).toBeLessThan(WEAK_MATCH_SCORE);
   });
 
@@ -1541,13 +1653,8 @@ describe('weak-match calibration against the live Fuse scale', () => {
     },
   );
 
-  it('keeps an off-target query that brushes a column alias above the threshold (#97)', () => {
-    // "Stocks of Fuel (Physical Units)" is the alias the off-target query reaches.
-    // At a `terms` weight of 1.0 the live corpus scored it 0.669, confident.
-    const [top] = searchRoutes('stock options', 5);
-    expect(top?.entry.route).toBe('electricity/electric-power-operational-data');
-    expect(top?.score).toBeCloseTo(0.7841, 4);
-    expect(top?.score).toBeGreaterThan(WEAK_MATCH_SCORE);
+  it('rejects an off-target query that brushes a column alias (#97)', () => {
+    expect(searchRoutes('stock options', 5)).toEqual([]);
   });
 
   describe('with facet values in the index', () => {
@@ -1585,7 +1692,7 @@ describe('weak-match calibration against the live Fuse scale', () => {
       expect(top?.entry.filter_hint).toBeUndefined();
       // The four sector values inherit "Electricity Sales to Ultimate Customers"
       // from their route; that text weighs as one document for all four.
-      expect(top?.score).toBeCloseTo(0.5714, 4);
+      expect(top?.score).toBeCloseTo(0.2956, 4);
       expect(top?.score).toBeLessThan(WEAK_MATCH_SCORE);
     });
 
@@ -1620,7 +1727,7 @@ describe('weak-match calibration against the live Fuse scale', () => {
       const [top] = searchRoutes('electricity price residential', 5);
       expect(top?.entry.route).toBe('electricity/retail-sales');
       expect(top?.entry.filter_hint).toEqual({ sectorid: 'RES' });
-      expect(top?.score).toBeCloseTo(0.31, 4);
+      expect(top?.score).toBeCloseTo(0.2608, 4);
       expect(top?.score).toBeLessThan(WEAK_MATCH_SCORE);
     });
 
@@ -1672,13 +1779,13 @@ describe('weak-match calibration against the live Fuse scale', () => {
 
     it.each([
       ['Henry Hub', 'natural-gas/pri/fut', { series: 'RNGWHHD' }, 0.4521],
-      ['WTI crude spot price', 'petroleum/pri/spt', { product: 'EPCWTI' }, 0.5695],
+      ['WTI crude spot price', 'petroleum/pri/spt', { product: 'EPCWTI' }, 0.4859],
       ['Cushing', 'petroleum/pri/spt', { series: 'RWTC' }, 0.4332],
       [
         'Electric Reliability Council of Texas',
         'electricity/rto/region-data',
         { respondent: 'ERCO' },
-        0.3588,
+        0.3242,
       ],
     ])('ranks %s on its benchmark entry below the threshold', (query, route, hint, score) => {
       const [top] = searchRoutes(query, 5);
@@ -1691,7 +1798,7 @@ describe('weak-match calibration against the live Fuse scale', () => {
     it('leaves the route-shaped and unanswerable probes on their side of the threshold', () => {
       const [advertised] = searchRoutes('electricity retail sales by state', 5);
       expect(advertised?.entry.route).toBe('electricity/retail-sales');
-      expect(advertised?.score).toBeCloseTo(0.5716, 4);
+      expect(advertised?.score).toBeCloseTo(0.2827, 4);
       const [unanswerable] = searchRoutes('solar capacity by state', 5);
       expect(unanswerable?.score).toBeCloseTo(0.9521, 4);
       expect(unanswerable?.score).toBeGreaterThan(WEAK_MATCH_SCORE);
@@ -1723,6 +1830,67 @@ describe('tokenized candidate gate', () => {
 
   beforeEach(() => {
     _resetRouteCache();
+  });
+
+  it('finds a measure in the last alias in either word order', () => {
+    initRouteCache(
+      [],
+      [
+        {
+          ...entry('electricity/summary', 'Summary', ''),
+          terms: [...filler(30).map((item) => item.name), 'Summer Capacity'],
+        },
+        ...filler(60),
+      ],
+    );
+    expect(searchRoutes('summer capacity', 1, 'phrase')[0]?.entry.route).toBe(
+      'electricity/summary',
+    );
+    expect(searchRoutes('capacity summer', 1)[0]?.entry.route).toBe('electricity/summary');
+  });
+
+  it('ranks residential prices above metering despite the repeated commodity in its path', () => {
+    initRouteCache(
+      [],
+      [
+        {
+          ...entry(
+            'electricity/state-electricity-profiles/meters',
+            'residential',
+            'sector value of Advanced Metering Infrastructure (electricity/state-electricity-profiles/meters) — filter with sector="RES".',
+          ),
+          filter_hint: { sector: 'RES' },
+        },
+        {
+          ...entry(
+            'electricity/retail-sales',
+            'residential',
+            'Sector value of Electricity Sales to Ultimate Customers (electricity/retail-sales) — filter with sectorid="RES".',
+          ),
+          filter_hint: { sectorid: 'RES' },
+        },
+        ...filler(60).map((item) => ({ ...item, name: 'Price' })),
+      ],
+    );
+    expect(searchRoutes('electricity price residential', 1)[0]?.entry).toMatchObject({
+      route: 'electricity/retail-sales',
+      filter_hint: { sectorid: 'RES' },
+    });
+  });
+
+  it('does not reward the same measure repeated across many column aliases', () => {
+    function summaryScore(terms: string[]) {
+      initRouteCache(
+        [],
+        [{ ...entry('electricity/summary', 'Summary', ''), terms }, ...filler(60)],
+      );
+      return searchRoutes('emissions commercial', 1)[0]?.score;
+    }
+    const single = summaryScore(['Commercial Sales', 'CO2 Emissions']);
+    assert.isDefined(single);
+    expect(
+      summaryScore(['Commercial Sales', 'CO2 Emissions', 'SO2 Emissions', 'NOx Emissions']),
+    ).toBeGreaterThanOrEqual(single);
   });
 
   it('promotes the entry covering both terms over one covering a single term well', () => {
@@ -1805,6 +1973,47 @@ describe('tokenized candidate gate', () => {
     expect(searchRoutes('food tonnage', 5)).toEqual(searchRoutes('food tonnage', 5, 'phrase'));
     // A term past the length bound keeps its fuzziness — one edit still matches.
     expect(searchRoutes('wood tonnnage', 5)[0]?.entry.route).toBe('wood/route');
+  });
+
+  describe('a rare term outweighing the rest of a query', () => {
+    beforeEach(() => {
+      initRouteCache(
+        [],
+        [
+          entry(
+            'petroleum/cons/refmg',
+            'Refiner Motor Gasoline Sales Volumes',
+            'EIA petroleum gas survey data',
+          ),
+          ...filler(60).map((item, i) => ({
+            ...item,
+            name: i < 30 ? 'Gasoline prices' : i < 45 ? 'Import sources' : 'Fuel supplies',
+          })),
+        ],
+      );
+    });
+
+    it('keeps the full sales match strong in either word order', () => {
+      for (const query of ['gasoline sales volumes', 'volumes gasoline sales']) {
+        const [top] = searchRoutes(query, 10);
+        expect(top?.entry.route).toBe('petroleum/cons/refmg');
+        expect(top?.score).toBeLessThan(WEAK_MATCH_SCORE);
+      }
+    });
+
+    it('preserves a match when the missing word carries less weight than the other hits', () => {
+      const [top] = searchRoutes('gasoline sector volumes', 10);
+      expect(top?.entry.route).toBe('petroleum/cons/refmg');
+      expect(top?.score).toBeCloseTo(0.328, 4);
+    });
+
+    it('keeps a sales result weak when the more specific trade term is absent', () => {
+      for (const query of ['gasoline import volumes', 'volumes gasoline import']) {
+        const [top] = searchRoutes(query, 10);
+        expect(top?.entry.route).toBe('petroleum/cons/refmg');
+        expect(top?.score).toBeGreaterThan(WEAK_MATCH_SCORE);
+      }
+    });
   });
 
   it('penalizes a missing term more the rarer it is', () => {

@@ -35,6 +35,7 @@ import {
   getIndexSize,
   getIndexStatus,
   getNode,
+  indexFacetValues,
   initRouteCache,
   isLeafNode,
   searchRoutes,
@@ -303,6 +304,105 @@ describe('cached facet diagnostics (#81)', () => {
       expect(paths).toEqual([`${LEAF}/data`]);
     },
   );
+
+  it.each([0, 1])(
+    'suggests only unambiguous full names and aliases with %i rows (#114)',
+    async (total) => {
+      const states = [
+        { id: 'CA', name: 'California', alias: 'TX' },
+        { id: 'TX', name: 'Texas', alias: '(TX) Texas' },
+        { id: 'A', name: 'Alfa', alias: 'ALFA' },
+        { id: 'B', name: 'Beta', alias: 'shared' },
+        { id: 'C', name: 'Gamma', alias: 'SHARED' },
+        { id: 'D', name: 'Delta', alias: 'beta' },
+      ];
+      const { paths, urls } = stubApiPaths({
+        [LEAF]: {
+          response: {
+            id: 'retail-sales',
+            facets: [{ id: 'stateid', description: 'State' }],
+            data: {},
+          },
+        },
+        [`${LEAF}/facet/stateid`]: { response: { totalFacets: states.length, facets: states } },
+        [`${LEAF}/data`]: { response: { total: String(total), data: total ? [row(0)] : [] } },
+      });
+      await runToolContract(describeRouteTool, {
+        route: LEAF,
+        facet: 'stateid',
+        values_query: 'California',
+      });
+      paths.length = 0;
+      const filters = {
+        stateid: [
+          'TX',
+          'tx',
+          'Texas',
+          'texas',
+          '(tx) TEXAS',
+          'Alfa',
+          'beta',
+          'shared',
+          'Tex',
+          'unknown',
+        ],
+      };
+      const result = await runToolContract(queryRouteTool, {
+        route: LEAF,
+        filters,
+        columns: ['price'],
+      });
+      expect(paths).toEqual([`${LEAF}/data`]);
+      expect(urls.at(-1)?.searchParams.getAll('facets[stateid][]')).toEqual(filters.stateid);
+      expect(result.structuredContent).toMatchObject({ appliedFilters: filters });
+      const notice = (result.structuredContent as { notice: string }).notice;
+      const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+      for (const surface of [notice, text]) {
+        expect(surface).toContain('For "tx", did you mean "TX"?');
+        expect(surface.match(/did you mean/g)).toHaveLength(5);
+        expect(surface).toContain('For "Texas", did you mean "TX"');
+        expect(surface).toContain('For "texas", did you mean "TX"');
+        expect(surface).toContain('For "Alfa", did you mean "A"');
+        if (!total) expect(surface).toContain('No rows matched');
+      }
+      expect(notice).toContain('For "(tx) TEXAS", did you mean "TX" (Texas)?');
+    },
+  );
+
+  it('suppresses a missing value carried only by a later staged page (#114)', async () => {
+    const { fetchMock } = stubApiPaths({
+      [LEAF]: {
+        response: {
+          id: 'retail-sales',
+          facets: [{ id: 'stateid', description: 'State' }],
+          data: {},
+        },
+      },
+      [`${LEAF}/facet/stateid`]: {
+        response: { totalFacets: 1, facets: [{ id: 'TX', name: 'Texas' }] },
+      },
+    });
+    const service = getEiaApiService();
+    await service.describe(LEAF, createMockContext());
+    for (const stateid of ['TX', 'US']) {
+      fetchMock.mockResolvedValueOnce(
+        httpResponse({ body: { response: { total: '2', data: [{ stateid }] } } }),
+      );
+    }
+    const result = await service.query(
+      LEAF,
+      {
+        filters: { stateid: ['TX', 'US', 'ZZ'] },
+        length: 1,
+        accumulate: true,
+      },
+      createMockContext(),
+    );
+    expect(result.accumulated?.rows).toEqual([{ stateid: 'TX' }, { stateid: 'US' }]);
+    expect(result.notices).toEqual([
+      'Filter stateid value "ZZ" is not in the complete cached vocabulary. The submitted filter was preserved.',
+    ]);
+  });
 
   it('does not fetch a vocabulary to diagnose a cold query', async () => {
     const { paths } = stubApiPaths({ [`${LEAF}/data`]: { response: { total: '0', data: [] } } });
@@ -6466,7 +6566,7 @@ describe('eia_search_routes — a query spelling a route path (#73)', () => {
     // The series still answer, behind the route.
     expect(structured.results.slice(1).some((r) => r.route === 'steo')).toBe(true);
     const firstHit = text.split('\n').find((line) => line.startsWith('['));
-    expect(firstHit).toBe('[leaf] **electricity/retail-sales** (score: 0.000)');
+    expect(firstHit).toBe('[leaf] **electricity/retail-sales** (score: 0)');
   });
 });
 
@@ -6812,6 +6912,50 @@ describe('EiaApiService.search — legacy APIv1 series IDs (#79)', () => {
     expect(results[0]?.entry).not.toHaveProperty('frequency');
     expect(results[0]?.score).toBeGreaterThan(0);
   });
+
+  it.each(['miss', 'timeout'])(
+    'falls back to a shared indexed key after a lookup %s',
+    async (failure) => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      stubSeriesLookup(() =>
+        failure === 'miss' ? { status: 404, body: { error: 'Unknown', code: 404 } } : 'stall',
+      );
+      await settle(getEiaApiService().search('wind', 1, createMockContext()));
+      for (const route of ['petroleum/stoc/wstk', 'petroleum/sum/sndw']) {
+        indexFacetValues(route, [
+          {
+            id: 'series',
+            description: 'Series',
+            values: [{ id: 'W_EPC0_SAX_YCUOK_MBBL', name: 'Cushing' }],
+          },
+        ]);
+      }
+      const query = 'pet.W_EPC0_SAX_YCUOK_MBBL.W';
+      const answer = await settle(runToolContract(searchRoutesTool, { query, limit: 1 }));
+      if (!answer.ok) throw answer.error;
+      const { structuredContent, content } = answer.value;
+      expect(structuredContent).toMatchObject({
+        effectiveQuery: query,
+        truncated: true,
+        results: [
+          {
+            score: 0,
+            route: 'petroleum/stoc/wstk',
+            filter_hint: { series: 'W_EPC0_SAX_YCUOK_MBBL' },
+          },
+        ],
+      });
+      const text = content.map((b) => (b.type === 'text' ? b.text : '')).join('');
+      expect(text).toContain('petroleum/stoc/wstk');
+      expect(text).toContain(failure === 'miss' ? 'does not recognize' : 'looking it up failed');
+      expect(text).toContain('Matched the indexed series key "W_EPC0_SAX_YCUOK_MBBL"');
+      expect(structuredContent).toMatchObject({
+        notice: expect.stringContaining('Frequency and columns are unknown.'),
+      });
+      expect(text).not.toContain('frequency=');
+      expect(text).not.toContain('columns=');
+    },
+  );
 
   it('looks up a non-ID that fits the grammar, then answers with the text search', async () => {
     const api = stubSeriesLookup(knownIds);
