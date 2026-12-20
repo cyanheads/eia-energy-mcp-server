@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-12-20
+
+Find petroleum and natural gas series by key and inspect staged data with accurate SQL types and row coverage.
+
 ## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-11-14 · ⚠️ Breaking
 
 The route tools refuse EIA endpoint paths ({route}/data, {route}/facet, seriesid/{id}) as route_not_found, and eia_dataframe_query refuses system-catalog names as aliases, CTE names, and register_as names. Concurrent first stagings share one canvas per tenant, and STEO and SEDS series IDs are search terms.
