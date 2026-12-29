@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-28 · ⚠️ Breaking
+
+Page through EIA search results and see when SQL inputs cover only part of an EIA result.
+
 ## [0.6.2](changelog/0.6.x/0.6.2.md) — 2026-12-20
 
 Send an identifying User-Agent header to fix HTTP 403 on Node.js, and accept EIA parameter and sibling count aliases across route tools.

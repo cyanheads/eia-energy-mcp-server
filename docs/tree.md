@@ -1,6 +1,6 @@
 # eia-energy-mcp-server - Directory Structure
 
-Generated on: 2026-12-20 01:55:26
+Generated on: 2026-12-29 04:54:15
 
 ```text
 eia-energy-mcp-server/
@@ -30,6 +30,7 @@ eia-energy-mcp-server/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
+│   ├── 0.7.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -139,7 +140,6 @@ eia-energy-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── search-battery.ts
 │   ├── split-changelog.ts
@@ -165,11 +165,14 @@ eia-energy-mcp-server/
 │   │       │   ├── query-route.tool.ts
 │   │       │   └── search-routes.tool.ts
 │   │       ├── count-limit.ts
+│   │       ├── describe-range.ts
 │   │       └── literal-table-cell.ts
 │   ├── services/
 │   │   ├── canvas-bridge/
-│   │   │   └── canvas-bridge.ts
+│   │   │   ├── canvas-bridge.ts
+│   │   │   └── sql-sources.ts
 │   │   └── eia/
+│   │       ├── api-key-rejected.ts
 │   │       ├── balancing-authorities.ts
 │   │       ├── eia-service.ts
 │   │       ├── filter-value-notice.ts
@@ -193,6 +196,7 @@ eia-energy-mcp-server/
 │   │   ├── canvas-bridge.test.ts
 │   │   ├── cold-start.test.ts
 │   │   ├── eia-service.test.ts
+│   │   ├── filter-value-notice.test.ts
 │   │   ├── http-classification.test.ts
 │   │   ├── normalize-description.test.ts
 │   │   ├── period-bounds.test.ts
