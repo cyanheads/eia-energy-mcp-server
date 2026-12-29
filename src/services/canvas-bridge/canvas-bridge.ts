@@ -9,9 +9,9 @@
  * Expiry is the canvas's:
  * every table is registered with the framework's per-table sliding TTL, which
  * the canvas extends whenever a query references the table and whose sweeper
- * drops it once the window lapses. Every path that reads or writes provenance
- * first reconciles it against the canvas's live table list, so an entry never
- * outlives the table it describes. Errors thrown below `query()` are re-thrown
+ * drops it once the window lapses. Listing and registering reconcile against
+ * live tables. Plain SQL reads provenance without mutating it.
+ * Errors thrown below `query()` are re-thrown
  * with the calling tool's declared recovery after the framework's own hint.
  * Registration and drop report their outcome as a value rather than a throw, so
  * a tool can keep a valid inline response beside a failed stage, and fail a
@@ -35,15 +35,29 @@ import {
 import { McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { idGenerator } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
+import { sqlSources } from './sql-sources.js';
+
+/** Positions within the ordered upstream result, one-based and inclusive. */
+export interface StagedRange {
+  first_row: number;
+  last_row: number;
+  total: number;
+}
+
+interface SourceCoverage {
+  coverageUnknown?: boolean;
+  partialSources?: (StagedRange & { name: string })[];
+}
 
 /**
  * Per-table provenance persisted in ctx.state. The canvas owns the schema and
  * sliding expiry and reports both in the same listing.
  */
-export interface DataframeMeta {
+export interface DataframeMeta extends SourceCoverage {
   createdAt: string;
   maxRows: number | undefined;
   queryParams: Record<string, unknown>;
+  range?: StagedRange;
   rowCount: number;
   sourceTool: string;
   tableName: string;
@@ -94,6 +108,7 @@ export type DropDataframeOutcome =
 export interface RegisterDataframeOptions {
   maxRows?: number;
   queryParams: Record<string, unknown>;
+  range?: StagedRange;
   rows: Record<string, unknown>[];
   sourceTool: string;
   truncated?: boolean;
@@ -236,8 +251,27 @@ function assertSelectableTableName(ctx: Context, name: string): void {
 
 export class CanvasBridge {
   private readonly provenanceQueues = new Map<Context['tenantId'], Set<() => void>>();
+  private readonly reads = new Set<{ tenantId: Context['tenantId']; changed: Set<string> }>();
 
   constructor(private readonly canvas: DataCanvas) {}
+
+  /**
+   * A plain read runs independently of the writer queue. If a name gets
+   * reused between execution and provenance lookup, its new ranges cannot
+   * describe the old result. Track only overlapping reads, never a name cache.
+   */
+  private trackRead(tenantId: Context['tenantId']) {
+    const read = { tenantId, changed: new Set<string>() };
+    this.reads.add(read);
+    return { changed: read.changed, [Symbol.dispose]: () => this.reads.delete(read) };
+  }
+
+  private async store(ctx: Context, meta: DataframeMeta) {
+    await ctx.state.set(`${META_PREFIX}${meta.tableName}`, meta);
+    for (const read of this.reads) {
+      if (read.tenantId === ctx.tenantId) read.changed.add(meta.tableName.toLowerCase());
+    }
+  }
 
   /**
    * Shared acquisition serializes minting only. Hold the tenant's turn through
@@ -319,12 +353,13 @@ export class CanvasBridge {
         tableName: result.tableName,
         sourceTool: options.sourceTool,
         queryParams: options.queryParams,
+        ...(options.range && { range: options.range }),
         createdAt: new Date(now).toISOString(),
         rowCount: result.rowCount,
         truncated: options.truncated ?? false,
         maxRows: options.maxRows,
       };
-      await ctx.state.set(`${META_PREFIX}${result.tableName}`, meta);
+      await this.store(ctx, meta);
 
       ctx.log.info('EIA dataframe registered', {
         tableName: result.tableName,
@@ -368,18 +403,76 @@ export class CanvasBridge {
     return entries.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
+  private async sourceCoverage(
+    ctx: Context,
+    sql: string,
+    entries: DataframeEntry[] | undefined,
+    changed: Set<string> | undefined,
+  ): Promise<SourceCoverage> {
+    try {
+      const sources = await sqlSources(sql, ctx.signal);
+      if (!sources.size) return {};
+      const names = new Set([...sources].map((name) => name.toLowerCase()));
+      const metadata =
+        entries ??
+        (
+          await ctx.state.getMany<DataframeMeta>([...sources].map((name) => META_PREFIX + name))
+        ).values();
+      const byName = new Map<string, DataframeMeta>();
+      for (const meta of metadata) byName.set(meta.tableName.toLowerCase(), meta);
+      // State keys preserve case, but DuckDB identifiers are case-insensitive.
+      if (!entries && byName.size < names.size) {
+        for await (const { meta } of this.iterateMeta(ctx)) {
+          const key = meta.tableName.toLowerCase();
+          if (names.has(key)) byName.set(key, meta);
+          if (byName.size === names.size) break;
+        }
+      }
+      const roots = new Map<string, StagedRange & { name: string }>();
+      let unknown = false;
+      for (const name of names) {
+        const meta = byName.get(name);
+        if (!meta || changed?.has(name)) {
+          unknown = true;
+          continue;
+        }
+        if (meta.range) {
+          if (meta.range.first_row > 1 || meta.range.last_row < meta.range.total) {
+            roots.set(meta.tableName, { name: meta.tableName, ...meta.range });
+          }
+        } else if (meta.sourceTool === 'eia_query_route' || meta.coverageUnknown) {
+          unknown = true;
+        }
+        for (const source of meta.partialSources ?? []) roots.set(source.name, source);
+      }
+      return {
+        ...(unknown && { coverageUnknown: true }),
+        ...(roots.size && { partialSources: [...roots.values()] }),
+      };
+    } catch (error) {
+      ctx.signal.throwIfAborted();
+      if (error instanceof Error && error.name === 'AbortError') throw error;
+      ctx.log.warning('Could not establish SQL source coverage.');
+      return { coverageUnknown: true };
+    }
+  }
+
   async query(
     ctx: Context,
     sql: string,
     options: BridgeQueryOptions = {},
-  ): Promise<{ result: QueryResult; meta?: { tableName: string; expiresAt: string } }> {
+  ): Promise<
+    SourceCoverage & { result: QueryResult; meta?: { tableName: string; expiresAt: string } }
+  > {
     if (options.registerAs !== undefined) assertSelectableTableName(ctx, options.registerAs);
     using _turn = options.registerAs === undefined ? undefined : await this.lockProvenance(ctx);
     const instance = await this.acquireSharedCanvas(ctx);
     const ttlMs = getServerConfig().datasetTtlSeconds * 1000;
     // Only the register_as branch writes provenance; a plain SELECT skips the
     // reconciliation pass so the analytical path stays a single canvas round trip.
-    if (options.registerAs !== undefined) await this.reconcile(ctx, instance);
+    const entries =
+      options.registerAs === undefined ? undefined : await this.reconcile(ctx, instance);
+    using read = entries ? undefined : this.trackRead(ctx.tenantId);
 
     let result: QueryResult;
     try {
@@ -394,25 +487,31 @@ export class CanvasBridge {
       throw withContractRecovery(ctx, error);
     }
 
-    const registerAs = options.registerAs;
-    if (!registerAs || !result.tableName) return { result };
-
     const now = Date.now();
-    const meta: DataframeMeta = {
-      tableName: result.tableName,
-      sourceTool: options.sourceTool ?? 'eia_dataframe_query',
-      queryParams: options.queryParams ?? { sql },
-      createdAt: new Date(now).toISOString(),
-      rowCount: result.rowCount,
-      truncated: false,
-      maxRows: undefined,
-    };
-    await ctx.state.set(`${META_PREFIX}${result.tableName}`, meta);
-
-    return {
-      result,
-      meta: { tableName: result.tableName, expiresAt: new Date(now + ttlMs).toISOString() },
-    };
+    const tableName = options.registerAs && result.tableName;
+    try {
+      const coverage = await this.sourceCoverage(ctx, sql, entries, read?.changed);
+      ctx.signal.throwIfAborted();
+      if (!tableName) return { result, ...coverage };
+      await this.store(ctx, {
+        tableName,
+        sourceTool: options.sourceTool ?? 'eia_dataframe_query',
+        queryParams: options.queryParams ?? { sql },
+        createdAt: new Date(now).toISOString(),
+        rowCount: result.rowCount,
+        truncated: false,
+        maxRows: undefined,
+        ...coverage,
+      });
+      return {
+        result,
+        ...coverage,
+        meta: { tableName, expiresAt: new Date(now + ttlMs).toISOString() },
+      };
+    } catch (error) {
+      if (tableName) await instance.drop(tableName);
+      throw error;
+    }
   }
 
   /**
@@ -442,7 +541,7 @@ export class CanvasBridge {
    * Delete provenance for tables the canvas no longer holds — swept at the end
    * of a sliding window, dropped, or lost with a recycled canvas — and return
    * the survivors joined with the canvas's current per-table expiry. Runs on
-   * every path that reads or writes provenance, not just the listing path: the
+   * the registration and listing paths: the
    * canvas sweeper removes tables without telling the bridge, so a caller who
    * only stages and queries would otherwise accumulate provenance for tables
    * that stopped existing hours ago.

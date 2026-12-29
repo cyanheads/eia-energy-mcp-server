@@ -17,6 +17,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 import { clampCount, countSchema, modeDescription } from '../count-limit.js';
+import { describeRange } from '../describe-range.js';
 import { literalTableCell, tableRow } from '../literal-table-cell.js';
 
 /**
@@ -82,7 +83,8 @@ export const dataframeQueryTool = tool('eia_dataframe_query', {
       thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
       when: "SQL names a file instead of a staged table (a quoted path such as 'data.csv'), or the engine refuses it as a write.",
-      recovery: 'To persist a result, pass register_as instead of writing to the canvas.',
+      recovery:
+        'Use eia_dataframe_describe to list staged tables. To persist a SELECT result, pass register_as.',
     },
     {
       reason: 'canvas_unavailable',
@@ -97,7 +99,7 @@ export const dataframeQueryTool = tool('eia_dataframe_query', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'SQL names a denied system catalog — information_schema, pg_catalog, a DuckDB internal metadata view (duckdb_tables, sqlite_master, pg_class, pg_tables, …), or a duckdb_<name>() call — anywhere in the statement outside string literals and comments, a column alias or CTE name included, or register_as is spelled like one.',
       recovery:
-        'If the name the message reports is a column alias, CTE, or register_as name of yours, rename it: a name spelled like a system catalog is refused wherever it appears.',
+        'Rename any column alias, CTE, or register_as name that matches a system catalog. Use eia_dataframe_describe to list staged tables.',
     },
     {
       reason: 'missing_table',
@@ -105,7 +107,15 @@ export const dataframeQueryTool = tool('eia_dataframe_query', {
       code: JsonRpcErrorCode.NotFound,
       when: 'SQL references a df_<id> table that is not staged — mistyped, already dropped, or past its expiry.',
       recovery:
-        'eia_query_route with stage: true restages a route table; the eia_dataframe_query register_as call that chained a table restages that one.',
+        'Check the name with eia_dataframe_describe. Restage a route with eia_query_route and stage: true, or repeat the eia_dataframe_query call that set register_as.',
+    },
+    {
+      reason: 'query_out_of_memory',
+      thrownBy: 'service',
+      code: JsonRpcErrorCode.DatabaseError,
+      when: 'DuckDB ran out of canvas memory while running the query.',
+      recovery:
+        'Stage a smaller source with filters or a shorter date range in eia_query_route, then use the new table name in eia_dataframe_query.',
     },
     {
       reason: 'non_select_statement',
@@ -208,7 +218,7 @@ export const dataframeQueryTool = tool('eia_dataframe_query', {
       .string()
       .optional()
       .describe(
-        'Reports skipped registration for an empty register_as and requested/effective row_limit and preview when clamped, including on short or empty results. When row_limit or preview ended the inline rows, names each bound and how to reach the rows it withheld (raise a bound below its cap, or page a register_as table with LIMIT/OFFSET and no ORDER BY).',
+        'Names partial source tables and their staged ranges, including through register_as, or indicates unknown source coverage. Reports skipped registration for an empty register_as and requested/effective row_limit and preview when clamped, including on short or empty results. When row_limit or preview ended the inline rows, names each bound and how to reach the rows it withheld (raise a bound below its cap, or page a register_as table with LIMIT/OFFSET and no ORDER BY).',
       ),
   },
 
@@ -236,7 +246,7 @@ export const dataframeQueryTool = tool('eia_dataframe_query', {
         ? { applied: Math.min(DEFAULT_PREVIEW, rowLimit.applied) }
         : clampCount(ctx, 'eia_dataframe_query', 'preview', input.preview, rowLimit.applied);
 
-    const { result, meta } = await bridge.query(ctx, input.sql, {
+    const { result, meta, partialSources, coverageUnknown } = await bridge.query(ctx, input.sql, {
       ...(input.register_as && { registerAs: input.register_as }),
       preview: preview.applied,
       rowLimit: rowLimit.applied,
@@ -269,9 +279,11 @@ export const dataframeQueryTool = tool('eia_dataframe_query', {
       const stageAndPage = `with register_as to stage the whole result as a dataframe${truncated ? ' with an exact row count' : ''}, then ${page('<name>')}`;
       // An omitted preview below its default was lowered to row_limit, which preview never exceeds.
       const previewCap =
-        input.preview === undefined && preview.applied < DEFAULT_PREVIEW
-          ? `preview capped the inline slice at ${preview.applied.toLocaleString()}, its default of ${DEFAULT_PREVIEW} lowered to row_limit`
-          : `preview capped the inline slice (it defaults to ${DEFAULT_PREVIEW})`;
+        input.preview !== undefined
+          ? `preview capped the inline slice at ${preview.applied.toLocaleString()}`
+          : preview.applied < DEFAULT_PREVIEW
+            ? `preview capped the inline slice at ${preview.applied.toLocaleString()}, its default of ${DEFAULT_PREVIEW} lowered to row_limit`
+            : `preview capped the inline slice (it defaults to ${DEFAULT_PREVIEW})`;
       if (truncated) {
         // A row_limit-cut result never carries a register_as table: that path counts the whole result.
         return shown < result.rowCount
@@ -305,7 +317,16 @@ export const dataframeQueryTool = tool('eia_dataframe_query', {
     });
     const registration =
       input.register_as === '' && 'register_as was empty, so no dataframe was registered.';
-    const notice = [registration, rowLimit.notice, preview.notice, boundNotice]
+    const notice = [
+      ...(partialSources ?? []).map(
+        (source) => `Partial source: ${source.name} holds ${describeRange(source)}.`,
+      ),
+      coverageUnknown && 'Source coverage is unknown for one or more inputs.',
+      registration,
+      rowLimit.notice,
+      preview.notice,
+      boundNotice,
+    ]
       .filter(Boolean)
       .join(' ');
     if (notice) ctx.enrich.notice(notice);

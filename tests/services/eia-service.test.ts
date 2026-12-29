@@ -193,7 +193,7 @@ function seedRouteCache() {
   );
 }
 
-describe('cached facet diagnostics (#81)', () => {
+describe('query ordering and cached facet diagnostics (#81, #127, #136)', () => {
   beforeEach(() => {
     vi.stubEnv('EIA_API_KEY', 'test-key');
     _resetServerConfig();
@@ -208,6 +208,564 @@ describe('cached facet diagnostics (#81)', () => {
     _resetEiaApiService();
     _resetRouteCache();
     _resetServerConfig();
+  });
+
+  it('does not add a series sort on a route without that facet', async () => {
+    const { urls } = stubApiPaths({
+      [`${LEAF}/data`]: { response: { total: '1', data: [row(0)] } },
+    });
+    for (const sort of [[], [{ column: 'price', direction: 'desc' as const }]]) {
+      const result = await runToolContract(queryRouteTool, { route: LEAF, sort });
+      expect(result.isError).not.toBe(true);
+      expect(urls.at(-1)?.searchParams.get('sort[0][column]')).toBe(sort.length ? 'price' : null);
+      expect(urls.at(-1)?.searchParams.has('sort[1][column]')).toBe(false);
+      if (sort.length) expect(result.structuredContent).toMatchObject({ appliedSort: sort });
+      else expect(result.structuredContent).not.toHaveProperty('appliedSort');
+    }
+  });
+
+  it.each(['petroleum/pri/gnd', 'natural-gas/prod/sum'])(
+    'uses the same effective order for every page on %s (#127)',
+    async (route) => {
+      const { urls, paths } = stubApiPaths({
+        [route]: { response: { id: 'leaf', facets: [{ id: 'series' }], data: { value: [] } } },
+        [`${route}/data`]: {
+          response: { total: '2', data: [{ period: '2025', series: 'B' }] },
+        },
+      });
+      const service = getEiaApiService();
+      const caller = [{ column: 'duoarea', direction: 'asc' as const }];
+      const page = await service.query(
+        route,
+        { columns: ['value'], length: 1, sort: caller, accumulate: true },
+        createMockContext(),
+      );
+      expect(page.accumulated?.rows).toHaveLength(2);
+      expect(paths).toEqual([route, `${route}/data`, `${route}/data`]);
+      expect(caller).toHaveLength(1);
+      for (const url of urls.slice(1)) {
+        expect([...url.searchParams].filter(([key]) => key.startsWith('sort['))).toEqual([
+          ['sort[0][column]', 'duoarea'],
+          ['sort[0][direction]', 'asc'],
+          ['sort[1][column]', 'period'],
+          ['sort[1][direction]', 'desc'],
+          ['sort[2][column]', 'series'],
+          ['sort[2][direction]', 'asc'],
+        ]);
+      }
+      const period = { column: 'period', direction: 'desc' } as const;
+      const series = { column: 'series', direction: 'asc' } as const;
+      const reverse = { column: 'series', direction: 'desc' } as const;
+      const oldest = { column: 'period', direction: 'asc' } as const;
+      for (const [sort, appliedSort] of [
+        [undefined, [period, series]],
+        [[], [period, series]],
+        [[reverse], [reverse, period]],
+        [[oldest], [oldest, series]],
+        [
+          [reverse, oldest],
+          [reverse, oldest],
+        ],
+      ] as const) {
+        const result = await runToolContract(queryRouteTool, {
+          route,
+          ...(sort && { sort: [...sort] }),
+        });
+        expect(result.structuredContent).toMatchObject({ appliedSort });
+        expect(result.content).toContainEqual(
+          expect.objectContaining({
+            text: expect.stringContaining(
+              appliedSort.map((key) => `${key.column} ${key.direction}`).join(', '),
+            ),
+          }),
+        );
+      }
+      expect(paths.filter((path) => path === route)).toHaveLength(1);
+    },
+  );
+
+  it('reads series from a warmed node without a metadata request', async () => {
+    const route = 'petroleum/prices';
+    initRouteCache(
+      [
+        {
+          id: 'petroleum',
+          name: 'Petroleum',
+          routes: [
+            {
+              id: 'prices',
+              name: 'Prices',
+              data: { value: [] },
+              facets: [{ id: 'series', description: 'Series' }],
+            },
+          ],
+        },
+      ],
+      [],
+    );
+    const { paths } = stubApiPaths({
+      [`${route}/data`]: { response: { total: '0', data: [] } },
+    });
+    const query = await getEiaApiService().query(
+      route,
+      { columns: ['value'] },
+      createMockContext(),
+    );
+    expect(query.appliedSort).toEqual([
+      { column: 'period', direction: 'desc' },
+      { column: 'series', direction: 'asc' },
+    ]);
+    expect(paths).toEqual([`${route}/data`]);
+  });
+
+  it('propagates cancellation during optional metadata lookup without requesting a page', async () => {
+    const controller = new AbortController();
+    const reason = new Error('Caller stopped the series lookup');
+    const fetchMock = vi.fn(async () => {
+      controller.abort(reason);
+      throw reason;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const query = getEiaApiService().query(
+      'natural-gas/prod/sum',
+      { columns: ['value'] },
+      createMockContext({ signal: controller.signal }),
+    );
+    await expect(query).rejects.toBeDefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps metadata required without columns and preserves the direct two-key data call', async () => {
+    const route = 'natural-gas/pri/fut';
+    const { paths } = stubApiPaths({
+      [`${route}/data`]: { response: { total: '1', data: [{ series: 'A' }] } },
+    });
+    await expect(getEiaApiService().query(route, {}, createMockContext())).rejects.toMatchObject({
+      data: { reason: 'route_not_found' },
+    });
+    const sort = [
+      { column: 'series', direction: 'desc' as const },
+      { column: 'period', direction: 'asc' as const },
+    ];
+    const result = await runToolContract(queryRouteTool, { route, columns: ['value'], sort });
+    expect(result.structuredContent).toMatchObject({ total: 1, appliedSort: sort });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(paths).toEqual([route, `${route}/data`]);
+  });
+
+  it.each([400, 401, 403, 404, 422])(
+    'keeps the data read after an optional metadata %i',
+    async (status) => {
+      const route = 'natural-gas/pri/fut';
+      const { fetchMock, urls } = stubApiPaths({
+        [`${route}/data`]: { response: { total: '1', data: [{ series: 'A' }] } },
+      });
+      for (const sort of [[], [{ column: 'series', direction: 'desc' as const }]]) {
+        fetchMock.mockResolvedValueOnce(httpResponse({ status, body: { error: 'refused' } }));
+        const result = await runToolContract(queryRouteTool, { route, columns: ['value'], sort });
+        expect(result.structuredContent).toMatchObject({
+          total: 1,
+          notice: expect.stringContaining('No sort keys were added'),
+        });
+        expect(JSON.stringify(result.content)).toContain('No sort keys were added');
+        expect(urls.at(-1)?.searchParams.get('sort[0][direction]')).toBe(
+          sort.length ? 'desc' : null,
+        );
+      }
+    },
+  );
+
+  it('lets the primary data error win after optional metadata rejection', async () => {
+    const { fetchMock } = stubApiPaths({});
+    fetchMock.mockResolvedValueOnce(httpResponse({ status: 404, body: {} }));
+    fetchMock.mockResolvedValueOnce(
+      httpResponse({
+        status: 403,
+        body: { error: { code: 'API_KEY_INVALID', message: 'Refused.' } },
+      }),
+    );
+    const result = await runToolContract(queryRouteTool, {
+      route: 'natural-gas/pri/fut',
+      columns: ['value'],
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'api_key_rejected' } },
+    });
+    expect(JSON.stringify(result.content)).toContain('api_key_rejected');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])(
+    'compacts a long series query without changing its values (unique %s)',
+    async (unique) => {
+      const route = 'natural-gas/pri/fut';
+      vi.stubEnv('EIA_API_KEY', 'key[1]&secret=1');
+      const series = Array.from({ length: 242 }, (_, i) =>
+        unique ? `CODE${String(i).padStart(3, '0')}` : 'RNGWHHD',
+      );
+      series.push('A[1]&x=y# %2B+');
+      const { urls } = stubApiPaths({
+        [route]: { response: { id: 'fut', facets: [{ id: 'series' }], data: { value: [] } } },
+        [`${route}/data`]: { response: { total: '0', data: [] } },
+      });
+      const result = await runToolContract(queryRouteTool, { route, filters: { series } });
+      expect(result.structuredContent).toMatchObject({ appliedFilters: { series } });
+      const url = urls[1]!;
+      expect(url.href.length).toBeLessThan(8192);
+      expect(url.search).toContain('facets[series][]=A%5B1%5D%26x%3Dy%23+%252B%2B');
+      expect(url.search).toContain('api_key=key%5B1%5D%26secret%3D1');
+      expect(url.searchParams.getAll('facets[series][]')).toEqual(series);
+      expect(url.searchParams.get('sort[1][column]')).toBe('series');
+      expect(urls).toHaveLength(2);
+    },
+  );
+
+  it.each([
+    ['bracketed text', (n: number) => '['.repeat(n)],
+    ['one long line', (n: number) => `${'1'.repeat(n)}\ny`],
+    ['line breaks throughout', (n: number) => '  \r\n'.repeat(n / 4)],
+  ] as const)(
+    'encodes long filter values in linear time on %s',
+    async (_name, shape) => {
+      const service = getEiaApiService();
+      const ctx = createMockContext();
+      vi.stubGlobal('fetch', async () => Response.json({ response: { total: '0', data: [] } }));
+      async function bestCpuMs(n: number) {
+        const filters = { stateid: shape(n) };
+        let best = Number.POSITIVE_INFINITY;
+        for (let trial = 0; trial < 4; trial++) {
+          const start = process.threadCpuUsage();
+          await service.query(LEAF, { filters }, ctx);
+          const cpu = process.threadCpuUsage(start);
+          best = Math.min(best, (cpu.user + cpu.system) / 1000);
+        }
+        return best;
+      }
+      for (let n = 5000; n <= 320000; n *= 2) {
+        expect(await bestCpuMs(n)).toBeLessThan(300);
+      }
+      let growth = Number.POSITIVE_INFINITY;
+      for (let pair = 0; pair < 3; pair++) {
+        const baseline = await bestCpuMs(5000);
+        growth = Math.min(growth, (await bestCpuMs(320000)) / baseline);
+      }
+      expect(growth).toBeLessThan(256);
+    },
+    0,
+  );
+
+  it('keeps the order when the final sorted stage page fits with its actual remaining length', async () => {
+    const route = 'natural-gas/pri/fut';
+    const { urls } = stubApiPaths({
+      [route]: { response: { id: 'fut', facets: [{ id: 'series' }], data: { value: [] } } },
+      [`${route}/data`]: { response: { total: '2', data: [{ series: 'A' }] } },
+    });
+    await getEiaApiService().query(
+      route,
+      {
+        length: 1,
+        accumulate: true,
+        filters: { series: Array<string>(317).fill('RNGWHHD') },
+      },
+      createMockContext(),
+    );
+    expect(urls[2]?.searchParams.get('length')).toBe('1');
+    expect(urls[2]?.searchParams.get('sort[1][column]')).toBe('series');
+  });
+
+  it.each([0, 1])(
+    'uses one order throughout a stage after HTTP 414 at offset %i',
+    async (failOffset) => {
+      const route = 'natural-gas/pri/fut';
+      const attempts: string[] = [];
+      vi.stubGlobal('fetch', async (input: string) => {
+        const url = new URL(input);
+        if (!url.pathname.endsWith('/data/')) {
+          return Response.json({
+            response: { id: 'fut', facets: [{ id: 'series' }], data: { value: [] } },
+          });
+        }
+        const p = url.searchParams;
+        const offset = Number(p.get('offset'));
+        const added = p.has('sort[1][column]');
+        attempts.push(`${offset} ${p.get('sort[0][direction]')} ${added}`);
+        if (offset === failOffset && added) return new Response('', { status: 414 });
+        const series = added ? 'A' : offset ? 'A' : 'B';
+        return Response.json({ response: { total: '2', data: [{ series }] } });
+      });
+      const sort = [{ column: 'period', direction: 'asc' as const }];
+      const result = await getEiaApiService().query(
+        route,
+        {
+          sort,
+          length: 1,
+          accumulate: true,
+          filters: { series: ['A', 'B', 'C'] },
+        },
+        createMockContext(),
+      );
+      expect(result.appliedSort).toEqual(sort);
+      expect(result.data).toEqual([{ series: 'B' }]);
+      expect(result.accumulated?.rows).toEqual([{ series: 'B' }, { series: 'A' }]);
+      expect(attempts).toEqual([
+        '0 asc true',
+        ...(failOffset ? ['1 asc true'] : []),
+        '0 asc false',
+        '1 asc false',
+      ]);
+      expect(result.notices).toEqual([expect.stringContaining('rows may repeat across pages')]);
+    },
+  );
+
+  it.each([true, false])(
+    'removes only added keys on a 414 and reports the actual order (%s)',
+    async (success) => {
+      const route = 'petroleum/pri/gnd';
+      const urls: URL[] = [];
+      vi.stubGlobal('fetch', async (input: string) => {
+        const url = new URL(input);
+        if (!url.pathname.endsWith('/data/'))
+          return Response.json({
+            response: { id: 'gnd', data: { value: [] }, facets: [{ id: 'series' }] },
+          });
+        urls.push(url);
+        if (urls.length === 1 || !success) return new Response('', { status: 414 });
+        return Response.json({ response: { total: '1', data: [{ series: 'A' }] } });
+      });
+      const result = await runToolContract(queryRouteTool, { route });
+      expect(urls).toHaveLength(2);
+      expect(urls[0]?.searchParams.get('sort[0][column]')).toBe('period');
+      expect(urls[1]?.searchParams.has('sort[0][column]')).toBe(false);
+      if (!success) {
+        expect(result.structuredContent).toMatchObject({
+          error: { data: { reason: 'uri_too_long', retryable: false } },
+        });
+        expect(JSON.stringify(result.content)).toContain('uri_too_long');
+        return;
+      }
+      expect(result.structuredContent).not.toHaveProperty('appliedSort');
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining('rows may repeat across pages'),
+      });
+      expect(JSON.stringify(result.content)).toContain('rows may repeat across pages');
+      expect(JSON.stringify(result.content)).not.toContain('Applied Sort');
+    },
+  );
+
+  it.each(['fails', 'aborted', 'short'])(
+    'protects the original stage when a shorter request is %s',
+    async (outcome) => {
+      const route = 'natural-gas/pri/fut';
+      const controller = new AbortController();
+      const { fetchMock } = stubApiPaths({});
+      for (const item of [
+        { response: { id: 'fut', data: { value: [] }, facets: [{ id: 'series' }] } },
+        { response: { total: '3', data: [{ series: 'A' }] } },
+      ])
+        fetchMock.mockResolvedValueOnce(Response.json(item));
+      fetchMock.mockResolvedValueOnce(new Response('', { status: 414 }));
+      fetchMock.mockImplementationOnce(async () => {
+        if (outcome === 'aborted') controller.abort();
+        if (outcome === 'short') return Response.json({ response: { total: '0', data: [] } });
+        return new Response('', { status: 414 });
+      });
+      const query = getEiaApiService().query(
+        route,
+        { length: 1, accumulate: true },
+        createMockContext({ signal: controller.signal }),
+      );
+      if (outcome === 'aborted') {
+        await expect(query).rejects.toBeDefined();
+      } else {
+        expect(await query).toMatchObject({
+          appliedSort: [
+            { column: 'period', direction: 'desc' },
+            { column: 'series', direction: 'asc' },
+          ],
+          notices: [expect.stringContaining('rejected a later page')],
+          accumulated: { rows: [{ series: 'A' }] },
+        });
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    },
+  );
+
+  it('discloses unstable paging if the optional series lookup times out', async () => {
+    vi.useFakeTimers();
+    try {
+      const route = 'petroleum/pri/gnd';
+      const { fetchMock, urls } = stubApiPaths({
+        [`${route}/data`]: { response: { total: '1', data: [{ series: 'A' }] } },
+      });
+      vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+        if (new URL(input).pathname.endsWith('/data/')) return fetchMock(input);
+        const signal = init.signal!;
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      });
+      const sort = [{ column: 'period', direction: 'asc' as const }];
+      const call = runToolContract(queryRouteTool, { route, columns: ['value'], sort });
+      await vi.advanceTimersByTimeAsync(10_000);
+      const result = await call;
+      const warning =
+        'EIA route metadata was unavailable. No sort keys were added, so rows may repeat across pages.';
+      expect(result.structuredContent).toMatchObject({ appliedSort: sort, notice: warning });
+      expect(result.content).toContainEqual(
+        expect.objectContaining({ text: expect.stringContaining(warning) }),
+      );
+      expect(urls[0]?.searchParams.get('sort[0][direction]')).toBe('asc');
+      expect(urls[0]?.searchParams.has('sort[1][column]')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports missing comparisons on both surfaces without fetching facet lists (#136)', async () => {
+    const route = 'electricity/facility-fuel';
+    const filters = { plantCode: ['0009', '10'], fuel2002: ['NG', 'ALL', 'GEO'] };
+    const data = [
+      { plantCode: '9', fuel2002: 'NG' },
+      { plantCode: '10', fuel2002: 'ALL' },
+    ];
+    const { paths } = stubApiPaths({
+      [`${route}/data`]: { response: { total: '2', data } },
+    });
+    const result = await runToolContract(queryRouteTool, {
+      route,
+      filters,
+      columns: ['generation'],
+    });
+    const notice = 'Filter fuel2002 value "GEO" returned no rows for these filters and dates.';
+    expect(result.structuredContent).toMatchObject({ appliedFilters: filters, notice });
+    expect(result.content).toContainEqual(
+      expect.objectContaining({ text: expect.stringContaining(notice) }),
+    );
+    expect(paths).toEqual([`${route}/data`]);
+  });
+
+  it.each([
+    { offset: 0, total: '3', data: [{ stateid: 'TX' }] },
+    { offset: 1, total: '2', data: [{ stateid: 'TX' }] },
+    { offset: 0, total: '2', data: [{ stateid: 'TX' }, {}] },
+    { offset: 0, total: '2', data: [{ stateid: 'TX' }, { stateid: null }] },
+  ])('skips partial or sparse comparisons %j', async ({ offset, total, data }) => {
+    stubApiPaths({ [`${LEAF}/data`]: { response: { total, data } } });
+    const result = await getEiaApiService().query(
+      LEAF,
+      { filters: { stateid: ['TX', 'ZZ'] }, offset },
+      createMockContext(),
+    );
+    expect(result.notices).toBeUndefined();
+  });
+
+  it.each([2, 3, 4])('checks accumulated rows only when complete (cap %i)', async (cap) => {
+    vi.stubEnv('EIA_CANVAS_MAX_ROWS', String(cap));
+    const { fetchMock } = stubApiPaths({});
+    for (const data of [
+      [{ stateid: 'TX' }],
+      [{ stateid: 'WA' }, { stateid: 'TX' }].slice(0, cap - 1),
+    ]) {
+      fetchMock.mockResolvedValueOnce(httpResponse({ body: { response: { total: '3', data } } }));
+    }
+    const result = await getEiaApiService().query(
+      LEAF,
+      { filters: { stateid: ['TX', 'WA', 'CA'] }, length: 1, accumulate: true },
+      createMockContext(),
+    );
+    expect(result.notices).toEqual(
+      cap === 2
+        ? undefined
+        : ['Filter stateid value "CA" returned no rows for these filters and dates.'],
+    );
+  });
+
+  it.each([
+    ['electricity/operating-generator-capacity', 'generatorid', '1', '01', true],
+    ['electricity/operating-generator-capacity', 'plantid', '9', '0009', false],
+    ['electricity/facility-fuel', 'plantCode', '9', '+9', false],
+    ['electricity/facility-fuel', 'plantCode', '9', ' 9.0 ', false],
+    ['electricity/facility-fuel', 'plantCode', '9', '9e0', false],
+    ['electricity/facility-fuel', 'plantCode', '9', '0x9', true],
+    ['electricity/facility-fuel', 'plantCode', '9', '9.0000000000000001', true],
+    ['electricity/facility-fuel', 'plantCode', '0', '1e-500', true],
+    ['electricity/facility-fuel', 'plantCode', '9007199254740992', '9007199254740993', true],
+    ['international', 'productId', '2', '02', false],
+    ['international', 'activityId', '12', '012', false],
+    ['coal/consumption-and-quality', 'sector', '1', '01', true],
+    ['coal/shipments/plant-aggregates', 'plant', '26', '026', false],
+    ['electricity/electric-power-operational-data', 'sectorid', '1', '01', false],
+    ['electricity/retail-sales', 'stateid', 'TX', 'tx', true],
+    ['nuclear-outages/generator-nuclear-outages', 'generator', '1', '01', false],
+    ['aeo/2025', 'tableId', '1', '01', false],
+    ['ieo/2023', 'tableId', '95', '095', false],
+  ] as const)('compares %s %s %s against %s', async (route, id, returned, other, absent) => {
+    stubApiPaths({
+      [`${route}/data`]: { response: { total: '1', data: [{ [id]: returned }] } },
+    });
+    const result = await getEiaApiService().query(
+      route,
+      { columns: ['value'], filters: { [id]: [returned, other] } },
+      createMockContext(),
+    );
+    expect(result.notices).toEqual(
+      absent
+        ? [`Filter ${id} value "${other}" returned no rows for these filters and dates.`]
+        : undefined,
+    );
+  });
+
+  it.each([
+    ['coal/shipments/receipts', 'mineMSHAId', '103376'],
+    ['coal/shipments/receipts', 'mineCountyId', '127'],
+    ['coal/mine-production', 'mineCountyId', '73'],
+  ])('compares padded and plain %s %s on every page', async (route, id, code) => {
+    const { fetchMock } = stubApiPaths({});
+    for (const [query, returned] of [
+      [`00${code}`, code],
+      [code, `00${code}`],
+    ] as const) {
+      for (const value of ['1', returned]) {
+        fetchMock.mockResolvedValueOnce(
+          httpResponse({ body: { response: { total: '2', data: [{ [id]: value }] } } }),
+        );
+      }
+      const result = await getEiaApiService().query(
+        route,
+        {
+          columns: ['value'],
+          length: 1,
+          accumulate: true,
+          filters: { [id]: ['1', query, '999999'] },
+        },
+        createMockContext(),
+      );
+      expect(result.notices).toEqual([
+        `Filter ${id} value "999999" returned no rows for these filters and dates.`,
+      ]);
+    }
+  });
+
+  it('compares numeric vocabulary and row IDs alike and never warns twice for a miss', async () => {
+    const route = 'electricity/facility-fuel';
+    stubApiPaths({
+      [route]: { response: { id: 'facility-fuel', facets: [{ id: 'plantCode' }], data: {} } },
+      [`${route}/facet/plantCode`]: {
+        response: { totalFacets: 2, facets: [{ id: '9' }, { id: '10' }] },
+      },
+      [`${route}/data`]: { response: { total: '1', data: [{ plantCode: '9' }] } },
+    });
+    const service = getEiaApiService();
+    await service.describe(route, createMockContext());
+    const result = await service.query(
+      route,
+      { filters: { plantCode: ['0009', '010', '011'] } },
+      createMockContext(),
+    );
+    expect(result.notices).toEqual([
+      'Filter plantCode value "011" is not in the complete cached vocabulary. The submitted filter was preserved.',
+      'Filter plantCode value "010" returned no rows for these filters and dates.',
+    ]);
   });
 
   it.each([undefined, 3, 2])(
@@ -254,7 +812,9 @@ describe('cached facet diagnostics (#81)', () => {
           expect.objectContaining({ text: expect.stringContaining(expectedNotice) }),
         );
       } else {
-        expect(result.structuredContent).not.toHaveProperty('notice');
+        expect(result.structuredContent).toMatchObject({
+          notice: 'Filter stateid values "ZZ", "tx" returned no rows for these filters and dates.',
+        });
       }
     },
   );
@@ -4262,7 +4822,9 @@ describe('EiaApiService.describe — facet values EIA sends without a name', () 
       { id: 'AMI', name: 'AMI' },
       { id: 'AMR', name: 'AMR' },
     ]);
-    expect(text).toContain('AMI=AMI, AMR=AMR');
+    expect(text).toContain('standalone ID');
+    expect(text).toContain('— AMI, AMR');
+    expect(text).not.toContain('AMI=AMI');
   });
 
   it('describes an international-shaped facet without a schema failure (#12)', async () => {
@@ -6342,7 +6904,12 @@ describe('eia_search_routes — truthful truncation over a real index (#56, #70,
   });
 
   /** Run the tool the way a client reaches it and return both surfaces. */
-  async function searchThroughTool(input: { query: string; limit?: number }) {
+  async function searchThroughTool(input: {
+    query: string;
+    limit?: number;
+    offset?: number;
+    length?: number;
+  }) {
     const result = await runToolContract(searchRoutesTool, input);
     const structured = result.structuredContent as Record<string, unknown> & {
       results?: Array<{ route: string }>;
@@ -6358,18 +6925,79 @@ describe('eia_search_routes — truthful truncation over a real index (#56, #70,
     expect(searchRoutes('cobalt', 1000).length).toBeGreaterThan(30);
   });
 
-  it('service: hasMore is false when the matches end exactly at limit', async () => {
-    const { results, hasMore } = await getEiaApiService().search('zinc', 3, createMockContext());
-
-    expect(results).toHaveLength(3);
-    expect(hasMore).toBe(false);
+  it('walks tied results once across a clamp, a changed page size and a short final page', async () => {
+    const first = await searchThroughTool({ query: 'cobalt', length: 50 });
+    expect(first.structured).toMatchObject({
+      offset: 0,
+      total_matches: 40,
+      next_offset: 30,
+      shown: 30,
+      truncated: true,
+    });
+    expect(first.text).toContain('1–30 of 40');
+    expect(first.text).toContain('offset=30');
+    const second = await searchThroughTool({ query: 'cobalt', offset: 30, limit: 7 });
+    expect(second.structured).toMatchObject({
+      offset: 30,
+      total_matches: 40,
+      next_offset: 37,
+      shown: 7,
+    });
+    expect(second.text).toContain('31–37 of 40');
+    const last = await searchThroughTool({ query: 'cobalt', offset: 37, limit: 7 });
+    expect(last.structured).toMatchObject({
+      offset: 37,
+      total_matches: 40,
+      shown: 3,
+      truncated: false,
+    });
+    expect(last.structured).not.toHaveProperty('next_offset');
+    expect(last.text).toContain('38–40 of 40');
+    expect([...first.routes, ...second.routes, ...last.routes]).toEqual(
+      Array.from({ length: 40 }, (_, i) => `metals/cobalt-${i}`).sort(),
+    );
   });
 
-  it('service: hasMore is true when one match lies past limit', async () => {
-    const { results, hasMore } = await getEiaApiService().search('zinc', 2, createMockContext());
+  it('distinguishes a page past the end from a query with no matches', async () => {
+    for (const offset of [3, Number.MAX_SAFE_INTEGER]) {
+      const past = await searchThroughTool({ query: 'zinc', offset });
+      expect(past.structured).toMatchObject({
+        offset,
+        total_matches: 3,
+        results: [],
+        truncated: false,
+        shown: 0,
+      });
+      expect(past.structured).not.toHaveProperty('next_offset');
+      expect(past.text).toContain('last valid offset is 2');
+      expect(past.text).not.toMatch(/No (matching routes|routes matched)/);
+    }
+    const none = await searchThroughTool({ query: 'qqxjjvv', offset: 4 });
+    expect(none.structured).toMatchObject({ offset: 4, total_matches: 0, truncated: false });
+    expect(none.text).toContain('No routes matched');
+    expect(none.text).not.toContain('last valid offset');
+  });
+
+  it('service: counts every match when the matches end exactly at limit', async () => {
+    const { results, totalMatches } = await getEiaApiService().search(
+      'zinc',
+      3,
+      createMockContext(),
+    );
+
+    expect(results).toHaveLength(3);
+    expect(totalMatches).toBe(3);
+  });
+
+  it('service: counts the match past limit', async () => {
+    const { results, totalMatches } = await getEiaApiService().search(
+      'zinc',
+      2,
+      createMockContext(),
+    );
 
     expect(results).toHaveLength(2);
-    expect(hasMore).toBe(true);
+    expect(totalMatches).toBe(3);
   });
 
   it('reports no truncation when the matches end exactly at limit', async () => {
@@ -6386,7 +7014,9 @@ describe('eia_search_routes — truthful truncation over a real index (#56, #70,
 
     expect(routes).toHaveLength(2);
     expect(structured).toMatchObject({ truncated: true, shown: 2, cap: 2 });
-    expect(structured.notice).toMatch(/^More matches exist — narrow the query or raise limit/);
+    expect(structured.notice).toBe(
+      'More matches exist. Continue with the same query and offset=2.',
+    );
     expect(text).toContain('More matches exist');
   });
 
@@ -6746,7 +7376,7 @@ describe('EiaApiService.search — legacy APIv1 series IDs (#79)', () => {
   it('answers a cold server with the one resolved result and starts no warm', async () => {
     const api = stubSeriesLookup(knownIds);
 
-    const { results, hasMore, seriesId, status } = await getEiaApiService().search(
+    const { results, totalMatches, seriesId, status } = await getEiaApiService().search(
       'PET.RWTC.W',
       10,
       createMockContext(),
@@ -6769,9 +7399,27 @@ describe('EiaApiService.search — legacy APIv1 series IDs (#79)', () => {
         score: 0,
       },
     ]);
-    expect(hasMore).toBe(false);
+    expect(totalMatches).toBe(1);
     expect(seriesId).toMatchObject({ outcome: 'resolved', seriesId: 'PET.RWTC.W' });
     expect(status.size).toBe(0);
+  });
+
+  it('reports a resolved ID outside its one-result window without starting a warm', async () => {
+    const api = stubSeriesLookup(knownIds);
+    const answer = await runToolContract(searchRoutesTool, { query: 'PET.RWTC.W', offset: 1 });
+    expect(api.paths).toEqual(['seriesid/PET.RWTC.W']);
+    expect(answer.structuredContent).toMatchObject({
+      results: [],
+      offset: 1,
+      total_matches: 1,
+      truncated: false,
+      indexComplete: false,
+    });
+    expect(answer.structuredContent).not.toHaveProperty('next_offset');
+    const text = JSON.stringify(answer.content);
+    expect(text).toContain('Resolved APIv1 series ID PET.RWTC.W');
+    expect(text).toContain('last valid offset is 0');
+    expect(text).not.toMatch(/pass filter_hint|No matching/);
   });
 
   it('resolves a lowercase ID as its uppercase spelling, on both surfaces of the tool', async () => {
@@ -6868,6 +7516,15 @@ describe('EiaApiService.search — legacy APIv1 series IDs (#79)', () => {
       .map((block) => (block.type === 'text' ? block.text : ''))
       .join('\n');
     expect(text).toContain(notice);
+    const past = await runToolContract(searchRoutesTool, { query: aeo, offset: 1 });
+    expect(past.structuredContent).toMatchObject({
+      results: [],
+      total_matches: 1,
+      offset: 1,
+      truncated: false,
+    });
+    expect(JSON.stringify(past.content)).toContain('EIA reports no rows');
+    expect(JSON.stringify(past.content)).toContain('last valid offset is 0');
   });
 
   it('answers a warm server with the resolved result alone, ahead of any text match', async () => {
@@ -6949,6 +7606,23 @@ describe('EiaApiService.search — legacy APIv1 series IDs (#79)', () => {
       expect(text).toContain('petroleum/stoc/wstk');
       expect(text).toContain(failure === 'miss' ? 'does not recognize' : 'looking it up failed');
       expect(text).toContain('Matched the indexed series key "W_EPC0_SAX_YCUOK_MBBL"');
+      expect(structuredContent).toMatchObject({ offset: 0, next_offset: 1 });
+      const aliasedPage = { query, offset: 1, length: 1 };
+      const page = await settle(runToolContract(searchRoutesTool, aliasedPage));
+      if (!page.ok) throw page.error;
+      expect(page.value.structuredContent).toMatchObject({
+        offset: 1,
+        shown: 1,
+        results: [
+          {
+            score: 0,
+            route: 'petroleum/sum/sndw',
+            filter_hint: { series: 'W_EPC0_SAX_YCUOK_MBBL' },
+          },
+        ],
+      });
+      expect(JSON.stringify(page.value.content)).toContain('petroleum/sum/sndw');
+      expect(JSON.stringify(page.value.content)).toContain('Matched the indexed series key');
       expect(structuredContent).toMatchObject({
         notice: expect.stringContaining('Frequency and columns are unknown.'),
       });

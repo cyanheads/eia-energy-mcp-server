@@ -54,6 +54,7 @@ describe('searchRoutesTool', () => {
           score: 0.3,
         },
       ],
+      totalMatches: 2,
       status: settled(150),
     });
 
@@ -77,7 +78,7 @@ describe('searchRoutesTool', () => {
   });
 
   it('returns empty results on no match', async () => {
-    mockSearch.mockResolvedValue({ results: [], status: settled(150) });
+    mockSearch.mockResolvedValue({ results: [], totalMatches: 0, status: settled(150) });
 
     const ctx = createMockContext({ errors: searchRoutesTool.errors });
     const input = searchRoutesTool.input.parse({ query: 'zzznomatch' });
@@ -110,7 +111,7 @@ describe('searchRoutesTool', () => {
   }
 
   it('flags truncation when the service reports a match past the limit', async () => {
-    mockSearch.mockResolvedValue({ results: ranked(5), hasMore: true, status: settled(150) });
+    mockSearch.mockResolvedValue({ results: ranked(5), totalMatches: 6, status: settled(150) });
 
     const ctx = createMockContext({ errors: searchRoutesTool.errors });
     const input = searchRoutesTool.input.parse({ query: 'electricity', limit: 5 });
@@ -121,12 +122,12 @@ describe('searchRoutesTool', () => {
     expect(enrichment.shown).toBe(5);
     expect(enrichment.cap).toBe(5);
     expect(enrichment.notice).toBe(
-      'More matches exist — narrow the query or raise limit (max 30).',
+      'More matches exist. Continue with the same query and offset=5.',
     );
   });
 
   it('does not flag truncation when the matches end exactly at the limit (#56)', async () => {
-    mockSearch.mockResolvedValue({ results: ranked(5), hasMore: false, status: settled(150) });
+    mockSearch.mockResolvedValue({ results: ranked(5), totalMatches: 5, status: settled(150) });
 
     const ctx = createMockContext({ errors: searchRoutesTool.errors });
     const input = searchRoutesTool.input.parse({ query: 'electricity', limit: 5 });
@@ -142,7 +143,11 @@ describe('searchRoutesTool', () => {
   it.each([30, 50])(
     'serves limit %i at 30 and names the cap instead of advising a larger limit',
     async (limit) => {
-      mockSearch.mockResolvedValue({ results: ranked(30), hasMore: true, status: settled(2197) });
+      mockSearch.mockResolvedValue({
+        results: ranked(30),
+        totalMatches: 31,
+        status: settled(2197),
+      });
 
       const ctx = createMockContext({ errors: searchRoutesTool.errors });
       await searchRoutesTool.handler(
@@ -150,17 +155,17 @@ describe('searchRoutesTool', () => {
         ctx,
       );
 
-      expect(mockSearch).toHaveBeenCalledWith('electricity', 30, ctx);
+      expect(mockSearch).toHaveBeenCalledWith('electricity', 30, ctx, 0);
       const enrichment = getEnrichment(ctx);
       expect(enrichment).toMatchObject({ truncated: true, shown: 30, cap: 30 });
       expect(enrichment.notice).toBe(
-        `${limit > 30 ? `Requested limit ${limit} was clamped to 30. ` : ''}More matches exist — one call returns at most 30; narrow the query to reach the rest.`,
+        `${limit > 30 ? `Requested limit ${limit} was clamped to 30. ` : ''}More matches exist — one call returns at most 30. Continue with the same query and offset=30.`,
       );
     },
   );
 
   it('reports a limit past 30 that finds few matches as complete, with the cap applied', async () => {
-    mockSearch.mockResolvedValue({ results: ranked(3), hasMore: false, status: settled(2197) });
+    mockSearch.mockResolvedValue({ results: ranked(3), totalMatches: 3, status: settled(2197) });
 
     const ctx = createMockContext({ errors: searchRoutesTool.errors });
     await searchRoutesTool.handler(
@@ -174,33 +179,33 @@ describe('searchRoutesTool', () => {
   });
 
   it('searches and echoes a padded query as its trimmed text (#55)', async () => {
-    mockSearch.mockResolvedValue({ results: [], hasMore: false, status: settled(150) });
+    mockSearch.mockResolvedValue({ results: [], totalMatches: 0, status: settled(150) });
 
     const ctx = createMockContext({ errors: searchRoutesTool.errors });
     await searchRoutesTool.handler(searchRoutesTool.input.parse({ query: '  coal  ' }), ctx);
 
-    expect(mockSearch).toHaveBeenCalledWith('coal', 10, ctx);
+    expect(mockSearch).toHaveBeenCalledWith('coal', 10, ctx, 0);
     expect(getEnrichment(ctx).effectiveQuery).toBe('coal');
   });
 
   it('respects limit parameter', async () => {
-    mockSearch.mockResolvedValue({ results: [], status: settled(0) });
+    mockSearch.mockResolvedValue({ results: [], totalMatches: 0, status: settled(0) });
 
     const ctx = createMockContext({ errors: searchRoutesTool.errors });
     const input = searchRoutesTool.input.parse({ query: 'energy', limit: 5 });
     await searchRoutesTool.handler(input, ctx);
 
-    expect(mockSearch).toHaveBeenCalledWith('energy', 5, ctx);
+    expect(mockSearch).toHaveBeenCalledWith('energy', 5, ctx, 0);
   });
 
   it('uses default limit of 10', async () => {
-    mockSearch.mockResolvedValue({ results: [], status: settled(0) });
+    mockSearch.mockResolvedValue({ results: [], totalMatches: 0, status: settled(0) });
 
     const ctx = createMockContext({ errors: searchRoutesTool.errors });
     const input = searchRoutesTool.input.parse({ query: 'energy' });
     await searchRoutesTool.handler(input, ctx);
 
-    expect(mockSearch).toHaveBeenCalledWith('energy', 10, ctx);
+    expect(mockSearch).toHaveBeenCalledWith('energy', 10, ctx, 0);
   });
 
   it('reports a corpus gap alongside the results rather than only when empty', async () => {
@@ -217,6 +222,7 @@ describe('searchRoutesTool', () => {
           score: 0.62,
         },
       ],
+      totalMatches: 1,
       status: {
         complete: false,
         incompleteRoutes: ['aeo/2020'],
@@ -238,7 +244,7 @@ describe('searchRoutesTool', () => {
   });
 
   it('omits indexGaps and marks the corpus complete when nothing is missing', async () => {
-    mockSearch.mockResolvedValue({ results: [], status: settled(2103) });
+    mockSearch.mockResolvedValue({ results: [], totalMatches: 0, status: settled(2103) });
 
     const ctx = createMockContext({ errors: searchRoutesTool.errors });
     const input = searchRoutesTool.input.parse({ query: 'zzznomatch' });
@@ -254,6 +260,7 @@ describe('searchRoutesTool', () => {
   it('tells a caller the empty set may be an artifact when the corpus is short', async () => {
     mockSearch.mockResolvedValue({
       results: [],
+      totalMatches: 0,
       status: { complete: false, incompleteRoutes: [], pendingPasses: ['steo_series'], size: 634 },
     });
 
@@ -276,6 +283,8 @@ describe('searchRoutesTool', () => {
   describe('format()', () => {
     it('renders results with score and isLeaf tag', () => {
       const result = {
+        offset: 0,
+        total_matches: 1,
         results: [
           {
             route: 'petroleum/pri/gnd',
@@ -293,11 +302,11 @@ describe('searchRoutesTool', () => {
       expect(text).toContain('[leaf] **petroleum/pri/gnd** (score: 0.12)');
     });
 
-    it('renders no-results message', () => {
-      const result = { results: [] };
+    it('renders an empty count without guessing why the page is empty', () => {
+      const result = { results: [], total_matches: 0, offset: 0 };
       const blocks = searchRoutesTool.format!(result);
       const text = (blocks[0] as { text: string }).text;
-      expect(text).toContain('No matching routes');
+      expect(text).toContain('0 of 0 matches');
     });
   });
 });

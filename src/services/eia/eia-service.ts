@@ -23,7 +23,8 @@
  * fetched, marked stale, rather than dropped. Rate-limit detection: EIA
  * returns `OVER_RATE_LIMIT` in the response body — classified as
  * ServiceUnavailable (retryable). A 414 (request URI over EIA's ~8 KB limit) is
- * a caller-input failure, `uri_too_long`, never retried. A fetch that throws
+ * never retried with the same URI. Query can omit its own extra sort keys
+ * once before reporting `uri_too_long`. A fetch that throws
  * before EIA answers — connection refused or reset, DNS failure — is
  * `upstream_unreachable` (ServiceUnavailable, retryable); a caller's abort
  * still propagates as cancellation. Every request is bounded in time: each
@@ -64,9 +65,10 @@
  * @module services/eia/eia-service
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { config } from '@cyanheads/mcp-ts-core/config';
 import {
+  forbidden,
   JsonRpcErrorCode,
   McpError,
   notFound,
@@ -87,7 +89,8 @@ import {
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
-import { filterValueNotice } from './filter-value-notice.js';
+import { apiKeyRecovery, apiKeyRejected } from './api-key-rejected.js';
+import { filterValueNotices } from './filter-value-notice.js';
 import { impossiblePeriod, lacksUtcOffset } from './period-bounds.js';
 import {
   frequenciesOf,
@@ -110,7 +113,7 @@ import {
   type NamedSeriesPass,
   normalizeDescription,
   replaceNode,
-  searchRoutes,
+  searchPage,
 } from './route-cache.js';
 import {
   parseSeriesId,
@@ -241,6 +244,9 @@ const ATTEMPT_TIMEOUT_MS = 45_000;
  * request, which belongs to no call, gets a deadline of the same length of its own.
  */
 const CALL_DEADLINE_MS = 56_000;
+
+/** Reserve time for the data page when metadata would only add sort keys. */
+const SORT_METADATA_BUDGET_MS = 10_000;
 
 /**
  * How long a cached route entry — route metadata and facet value lists — is
@@ -419,9 +425,43 @@ function routeNotQueryable(message: string): McpError {
   });
 }
 
+/** The API returns a string with a separate code, the gateway a nested error. */
+const eiaError = z.object({
+  code: z.union([z.string(), z.number()]).optional(),
+  error: z.union([
+    z.string(),
+    z.object({ code: z.string().optional(), message: z.string().optional() }),
+  ]),
+});
+
+/** An upstream explanation can quote the entire request, including its credentials. */
+function safeExplanation(message: string, apiKey: string): string {
+  const withoutUrls = message
+    .replace(/https?:\/\/[^\s]+/gi, '[URL]')
+    .replace(/\b(?:api[_-]?key|token|access_token)\s*=\s*[^&\s]+/gi, '[redacted]');
+  if (!apiKey) return withoutUrls;
+  const encoded = new URLSearchParams({ k: apiKey }).toString().slice(2);
+  return withoutUrls
+    .replaceAll(encoded, '[redacted]')
+    .replaceAll(encodeURIComponent(apiKey), '[redacted]')
+    .replaceAll(apiKey, '[redacted]');
+}
+
 /** Message text for a caught value of unknown type. */
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** Project the same classification whether the tree is cached or still warming. */
+function browseEntry(route: string, node: RawRouteNode): RouteEntry {
+  return {
+    id: node.id,
+    name: node.name,
+    description: normalizeDescription(node.description),
+    route,
+    isLeaf: isLeafNode(node),
+    ...(node.incomplete && { unresolved: true as const }),
+  };
 }
 
 /** Route paths in a built tree whose metadata fetch failed. */
@@ -664,10 +704,11 @@ function routeMetadataOf(
 /**
  * The failure for a describe whose `facet` input names a facet whose value
  * list EIA did not return: there is no window to page, and an empty one would
- * read as an empty facet. Retryable either way — a rate-limited leg keeps
- * `rate_limited` so the caller backs off rather than retrying at once.
+ * read as an empty facet. Keep a definitive key rejection and distinguish a
+ * rate-limited leg so the caller knows when to back off.
  */
 function facetUnavailable(route: string, facetId: string, cause: unknown): McpError {
+  if (cause instanceof McpError && cause.data?.reason === apiKeyRejected.reason) return cause;
   const rateLimited = cause instanceof McpError && cause.data?.reason === 'rate_limited';
   return serviceUnavailable(
     `EIA did not return the values of facet "${facetId}" on route "${route}"${rateLimited ? ' — rate limit exceeded' : ''}.`,
@@ -847,6 +888,22 @@ class EiaApiService {
         url.searchParams.set(key, value);
       }
     }
+    /**
+     * EIA accepts literal brackets in parameter names. Near its request-line
+     * limit, save eight bytes per facet value without touching the encoded
+     * values, API key or other delimiters.
+     */
+    if (path.endsWith('/data/') && url.href.length >= 8000) {
+      url.search = url.search
+        .slice(1)
+        .split('&')
+        .map((pair) => {
+          const equals = pair.indexOf('=');
+          const name = pair.slice(0, equals).replaceAll('%5B', '[').replaceAll('%5D', ']');
+          return name + pair.slice(equals);
+        })
+        .join('&');
+    }
     return url.toString();
   }
 
@@ -938,8 +995,6 @@ class EiaApiService {
 
     // EIA refuses a request line past about 8 KB with an HTML 414 page. The
     // same URI fails the same way on every attempt, so it is never retried.
-    // Status decides every non-OK answer; only a 200 body that fails to
-    // parse as JSON is classified from its contents.
     if (response.status === 414) {
       throw validationError(
         `EIA rejected the request as too long (HTTP 414): its URI ran to ${url.length.toLocaleString('en-US')} characters, past EIA's limit of about 8 KB.`,
@@ -955,19 +1010,30 @@ class EiaApiService {
         });
       }
 
-      // Parse EIA's error body — it often includes an actionable message.
-      // Shape: { error: string, code: number } or plain text.
-      let upstreamMessage: string | undefined;
+      let body: unknown;
       try {
-        const errBody = JSON.parse(text) as Record<string, unknown>;
-        if (typeof errBody.error === 'string') upstreamMessage = errBody.error;
+        body = JSON.parse(text);
       } catch {
-        // non-JSON body — ignore
+        // HTML and plain-text refusals carry no trusted EIA error fields.
       }
-
-      const detail = upstreamMessage
-        ? `EIA API error: ${upstreamMessage}`
+      const envelope = eiaError.safeParse(body).data;
+      const nested = typeof envelope?.error === 'object' ? envelope.error : undefined;
+      const code = nested?.code ?? envelope?.code;
+      const raw = typeof envelope?.error === 'string' ? envelope.error : nested?.message;
+      const detail = raw
+        ? `EIA API error: ${safeExplanation(raw, this.apiKey)}`
         : `EIA API returned HTTP ${response.status}.`;
+      if (typeof code === 'string' && code.startsWith('API_KEY_')) {
+        throw forbidden(
+          raw && !detail.includes('[redacted]') ? detail : 'EIA rejected the server’s API key.',
+          {
+            status: response.status,
+            reason: apiKeyRejected.reason,
+            retryable: false,
+            recovery: { hint: apiKeyRecovery },
+          },
+        );
+      }
 
       const error = await httpErrorFromResponse(response, {
         service: 'EIA',
@@ -1495,13 +1561,7 @@ class EiaApiService {
       if (isLeafNode(node)) return { path: normalizedPath, children: [], isLeaf: true };
     }
 
-    const children: RouteEntry[] = getChildren(normalizedPath).map(({ id, route, node }) => ({
-      id,
-      name: node.name,
-      description: node.description ?? '',
-      route,
-      isLeaf: isLeafNode(node),
-    }));
+    const children = getChildren(normalizedPath).map(({ route, node }) => browseEntry(route, node));
     return { path: normalizedPath, children, isLeaf: false };
   }
 
@@ -1542,13 +1602,7 @@ class EiaApiService {
       (node.routes ?? []).map(async (stub): Promise<RouteEntry> => {
         const route = path ? `${path}/${stub.id}` : stub.id;
         const child = await this.resolveNode(stub, route, gate, ctx, deadlineAt);
-        return {
-          id: stub.id,
-          name: child.name,
-          description: normalizeDescription(child.description),
-          route,
-          isLeaf: isLeafNode(child),
-        };
+        return browseEntry(route, child);
       }),
     );
     return { path, children, isLeaf: false };
@@ -1838,7 +1892,7 @@ class EiaApiService {
       frequency?: string;
       start?: string;
       end?: string;
-      sort?: Array<{ column: string; direction: 'asc' | 'desc' }>;
+      sort?: DataResponse['appliedSort'];
       offset?: number;
       length?: number;
     },
@@ -1869,20 +1923,41 @@ class EiaApiService {
     if (opts.start) params.start = opts.start;
     if (opts.end) params.end = opts.end;
 
-    // Every row carries `period` and each facet ID whatever `data[]` says, and
-    // `data[]` accepts only data columns — so a caller naming one of those in
-    // `columns` is asking for a field it gets anyway. Those names are dropped
-    // unless a data column shares them. When this process holds neither the
-    // node's metadata nor a describe of the route, `columns` goes out as given
-    // rather than spending a request to clean it — unless the tree has not
-    // landed, when nothing has classified the route either: EIA answers a
-    // category's /data with a bare 404, so the route metadata is fetched first,
-    // failing a category as route_not_queryable and supplying the columns.
-    const known =
-      this.knownColumnIds(normalizedRoute, cachedNode) ??
-      (treeReady
-        ? undefined
-        : columnIdsOf(await this.cacheRouteMetadata(normalizedRoute, ctx, deadlineAt)));
+    /**
+     * Missing metadata matters before the tree lands (a category's /data
+     * answers 404), for an omitted projection (EIA needs explicit data[]),
+     * and in the two families with series facets (even an explicit projection
+     * needs the facet IDs to decide ordering). Never fetch facet values here.
+     */
+    const callerSort = opts.sort ?? [];
+    const appliedSort = [...callerSort];
+    const needsPeriod = !appliedSort.some((s) => s.column === 'period');
+    const needsSeries = !appliedSort.some((s) => s.column === 'series');
+    let sortNotice: string | undefined;
+    let known = this.knownColumnIds(normalizedRoute, cachedNode);
+    if (!known && (!treeReady || !opts.columns?.length)) {
+      known = columnIdsOf(await this.cacheRouteMetadata(normalizedRoute, ctx, deadlineAt));
+    } else if (
+      !known &&
+      (normalizedRoute.startsWith('petroleum/') || normalizedRoute.startsWith('natural-gas/')) &&
+      (needsPeriod || needsSeries)
+    ) {
+      try {
+        const until = Math.min(deadlineAt, Date.now() + SORT_METADATA_BUDGET_MS);
+        known = columnIdsOf(await this.cacheRouteMetadata(normalizedRoute, ctx, until));
+      } catch (err) {
+        // Only the data endpoint can reject a query that needs no metadata to run.
+        if (
+          ctx.signal.aborted ||
+          !(err instanceof McpError) ||
+          err.code === JsonRpcErrorCode.RequestCancelled
+        )
+          throw err;
+        sortNotice =
+          'EIA route metadata was unavailable. No sort keys were added, so rows may repeat across pages.';
+      }
+    }
+    // EIA already returns period and facet IDs. Only send them if also data columns.
     const projection =
       known && opts.columns
         ? opts.columns.filter(
@@ -1892,16 +1967,8 @@ class EiaApiService {
         : opts.columns;
     const appliedColumns = projection?.length ? projection : undefined;
 
-    // EIA only returns value fields when data[] params are explicitly set, so a
-    // query that names no data column sends every one the route has. Those IDs
-    // come from the warmed node or the metadata cache, and failing both from
-    // the route metadata alone — never from the facet value lists, which a
-    // query does not use and which cost one request per facet.
-    const columnsToRequest =
-      appliedColumns ??
-      (known ?? columnIdsOf(await this.cacheRouteMetadata(normalizedRoute, ctx, deadlineAt)))
-        .dataColumnIds;
-    if (columnsToRequest.length) {
+    const columnsToRequest = appliedColumns ?? known?.dataColumnIds;
+    if (columnsToRequest?.length) {
       params['data[]'] = columnsToRequest;
     }
 
@@ -1912,11 +1979,11 @@ class EiaApiService {
       }
     }
 
-    for (const [i, s] of (opts.sort ?? []).entries()) {
-      params[`sort[${i}][column]`] = s.column;
-      params[`sort[${i}][direction]`] = s.direction;
+    // EIA repeats tied rows across offsets without both parts of a series row's key.
+    if (known?.facetIds.includes('series')) {
+      if (needsPeriod) appliedSort.push({ column: 'period', direction: 'desc' });
+      if (needsSeries) appliedSort.push({ column: 'series', direction: 'asc' });
     }
-
     const offset = opts.offset ?? 0;
     const length = opts.length ?? 25;
 
@@ -1929,56 +1996,129 @@ class EiaApiService {
       );
     }
 
-    const firstStartedAt = Date.now();
-    const first = await this.fetchDataPage(
-      normalizedRoute,
-      params,
-      offset,
-      length,
-      ctx,
-      deadlineAt,
-    );
-    const firstPageMs = Date.now() - firstStartedAt;
+    const read = (sort: typeof appliedSort) =>
+      this.queryPages(
+        normalizedRoute,
+        params,
+        { offset, length, sort, accumulate: opts.accumulate === true },
+        ctx,
+        deadlineAt,
+      );
+    const addedKeys = appliedSort.length > callerSort.length;
+    let result: DataResponse | undefined;
+    try {
+      result = await read(appliedSort);
+    } catch (err) {
+      if (
+        ctx.signal.aborted ||
+        !addedKeys ||
+        !(err instanceof McpError) ||
+        err.data?.reason !== 'uri_too_long'
+      )
+        throw err;
+    }
+    /**
+     * An offset or page size with more digits can put a later page over
+     * the limit. Start over so a stage never splices two different orders.
+     * Keep the original preview if the shorter request cannot improve it.
+     */
+    if (!result || (addedKeys && result.accumulated?.uriTooLong)) {
+      try {
+        const shorter = await read(callerSort);
+        if (
+          !result ||
+          (shorter.accumulated?.rows.length ?? shorter.data.length) >
+            (result.accumulated?.rows.length ?? result.data.length)
+        ) {
+          result = shorter;
+          sortNotice =
+            'EIA rejected the longer request URI. No sort keys were added, so rows may repeat across pages.';
+        }
+      } catch (err) {
+        if (
+          !result ||
+          ctx.signal.aborted ||
+          !(err instanceof McpError) ||
+          err.code === JsonRpcErrorCode.RequestCancelled
+        )
+          throw err;
+      }
+    }
+    if (appliedColumns) result.appliedColumns = appliedColumns;
+    const { data, total } = result;
+
+    // A complete result establishes absence for this query even on a cold cache.
+    const rows = result.accumulated?.rows ?? data;
+    const complete =
+      offset === 0 && total > 0 && rows.length === total && (!result.accumulated || !sortNotice);
+    const notices: string[] = [];
+    if (sortNotice) notices.push(sortNotice);
+    if (result.accumulated?.uriTooLong) {
+      notices.push(
+        'EIA rejected a later page because the request URI was too long. Split the filter values across calls.',
+      );
+    }
+    const now = Date.now();
+    const facets = _routeMetaCache.get(normalizedRoute)?.facets;
+    for (const [id, submitted] of Object.entries(opts.filters ?? {})) {
+      const facet = facets?.find((entry) => entry.id === id);
+      const vocabulary =
+        facet?.complete && facet.fetchedAt !== undefined && !isExpired(facet.fetchedAt, now)
+          ? facet
+          : undefined;
+      notices.push(
+        ...filterValueNotices(normalizedRoute, id, submitted, rows, complete, vocabulary),
+      );
+    }
+    if (notices.length) result.notices = notices;
+
+    return result;
+  }
+
+  /** Fetch the preview and any requested stage under one immutable ordering. */
+  private async queryPages(
+    route: string,
+    baseParams: Record<string, string | string[]>,
+    page: {
+      offset: number;
+      length: number;
+      sort: NonNullable<DataResponse['appliedSort']>;
+      accumulate: boolean;
+    },
+    ctx: Context,
+    deadlineAt: number,
+  ): Promise<DataResponse> {
+    const { offset, length, sort, accumulate } = page;
+    const params = { ...baseParams };
+    for (const [i, key] of sort.entries()) {
+      params[`sort[${i}][column]`] = key.column;
+      params[`sort[${i}][direction]`] = key.direction;
+    }
+    const startedAt = Date.now();
+    const first = await this.fetchDataPage(route, params, offset, length, ctx, deadlineAt);
+    const firstPageMs = Date.now() - startedAt;
     const total = parseInt(first.response.total ?? '0', 10);
     const data: DataRow[] = first.response.data ?? [];
-
     const result: DataResponse = {
-      route: normalizedRoute,
+      route,
       total,
       dateFormat: first.response.dateFormat ?? '',
-      frequency: first.response.frequency ?? opts.frequency ?? '',
+      frequency:
+        first.response.frequency ??
+        (typeof baseParams.frequency === 'string' ? baseParams.frequency : ''),
       data,
       warnings: first.warnings?.length ? first.warnings : undefined,
-      ...(appliedColumns && { appliedColumns }),
+      ...(sort.length && { appliedSort: sort }),
     };
-
-    if (opts.accumulate && data.length > 0 && offset + data.length < total) {
+    if (accumulate && data.length > 0 && offset + data.length < total) {
       result.accumulated = await this.accumulatePages(
-        normalizedRoute,
+        route,
         params,
         { offset, total, first: data, firstPageMs },
         ctx,
         deadlineAt,
       );
     }
-
-    // A query never refreshes a list. Only a current, complete one can establish a miss.
-    const notices: string[] = [];
-    const now = Date.now();
-    for (const facet of _routeMetaCache.get(normalizedRoute)?.facets ?? []) {
-      const submitted = opts.filters?.[facet.id];
-      if (
-        !facet.complete ||
-        facet.fetchedAt === undefined ||
-        isExpired(facet.fetchedAt, now) ||
-        submitted === undefined
-      )
-        continue;
-      const notice = filterValueNotice(facet, submitted, result.accumulated?.rows ?? data);
-      if (notice) notices.push(notice);
-    }
-    if (notices.length) result.notices = notices;
-
     return result;
   }
 
@@ -2063,6 +2203,7 @@ class EiaApiService {
     let nextOffset = seed.offset + seed.first.length;
     let capped = false;
     let timedOut = false;
+    let uriTooLong = false;
     let slowestPageMs = seed.firstPageMs;
 
     while (nextOffset < seed.total) {
@@ -2082,14 +2223,22 @@ class EiaApiService {
         });
         break;
       }
-      const pageSize = Math.min(EIA_MAX_ROWS_PER_REQUEST, cap - rows.length);
+      // Avoid spending URI bytes on extra length digits at the end of a sorted walk.
+      let pageSize = Math.min(EIA_MAX_ROWS_PER_REQUEST, cap - rows.length);
+      if (params['sort[0][column]']) pageSize = Math.min(pageSize, seed.total - nextOffset);
       let pageRows: DataRow[];
       try {
         const page = await this.fetchDataPage(route, params, nextOffset, pageSize, ctx, deadlineAt);
         pageRows = page.response.data ?? [];
       } catch (err) {
-        if (ctx.signal.aborted) throw err;
-        timedOut = err instanceof McpError && err.data?.reason === 'upstream_timeout';
+        if (
+          ctx.signal.aborted ||
+          !(err instanceof McpError) ||
+          err.code === JsonRpcErrorCode.RequestCancelled
+        )
+          throw err;
+        timedOut = err.data?.reason === 'upstream_timeout';
+        uriTooLong = err.data?.reason === 'uri_too_long';
         ctx.log.warning('EIA canvas accumulation stopped early', {
           route,
           nextOffset,
@@ -2113,7 +2262,13 @@ class EiaApiService {
       timedOut,
     });
 
-    return { cap, capped, rows, ...(timedOut && { timedOut: true as const }) };
+    return {
+      cap,
+      capped,
+      rows,
+      ...(timedOut && { timedOut: true }),
+      ...(uriTooLong && { uriTooLong: true }),
+    };
   }
 
   /**
@@ -2177,8 +2332,8 @@ class EiaApiService {
    * Fuzzy search across the route index, answered once the corpus is as
    * complete as this process can make it within `SEARCH_WARM_BUDGET_MS`.
    * `status` travels with the results so a short or oddly-ranked answer is
-   * never mistaken for a settled one, and `hasMore` says whether the results
-   * are every match or the first `limit` of them.
+   * never mistaken for a settled one. `totalMatches` counts this ranking
+   * before applying the caller's offset and limit.
    *
    * A query shaped like an APIv1 series ID is looked up first, under
    * `SERIES_ID_LOOKUP_BUDGET_MS`; a hit is the one result, at score 0, and
@@ -2190,9 +2345,9 @@ class EiaApiService {
     query: string,
     limit: number,
     ctx: Context,
+    offset = 0,
   ): Promise<{
-    /** True when at least one match ranks past `limit` — the results are a prefix. */
-    hasMore: boolean;
+    totalMatches: number;
     results: Array<{ entry: SearchResultEntry; score: number }>;
     /** Present when the query is shaped like a series ID: what its lookup came to. */
     seriesId?: SeriesIdLookup;
@@ -2208,22 +2363,17 @@ class EiaApiService {
         : await this.lookupSeriesId(id, ctx, startedAt + SERIES_ID_LOOKUP_BUDGET_MS);
     if (lookup?.outcome === 'resolved') {
       return {
-        hasMore: false,
-        results: [{ entry: lookup.entry, score: 0 }],
+        totalMatches: 1,
+        results: offset === 0 ? [{ entry: lookup.entry, score: 0 }] : [],
         seriesId: lookup,
         status: getIndexStatus(),
       };
     }
 
     await this.ensureIndexWarmed(ctx, SEARCH_WARM_BUDGET_MS - (Date.now() - startedAt));
-    // One match of lookahead: `searchRoutes` scores and sorts every candidate
-    // before it slices, so asking for one more costs nothing and is the only
-    // way to tell a search that ended at `limit` from one that was cut there.
     const seriesKey = lookup && indexedSeriesKey(lookup.seriesId);
-    const ranked = searchRoutes(seriesKey ?? query, limit + 1);
     return {
-      hasMore: ranked.length > limit,
-      results: ranked.slice(0, limit),
+      ...searchPage(seriesKey ?? query, limit, offset),
       ...(lookup && { seriesId: lookup }),
       ...(seriesKey && { seriesKey }),
       status: getIndexStatus(),

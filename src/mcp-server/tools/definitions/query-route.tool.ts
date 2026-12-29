@@ -6,8 +6,8 @@
  * (CANVAS_PROVIDER_TYPE=duckdb, the default) the service walks offset pages up to
  * EIA_CANVAS_MAX_ROWS and registers the accumulated set, returning a dataset
  * handle whose note points at eia_dataframe_describe for its column names and
- * eia_dataframe_query for SQL. Left off, the call costs one upstream
- * request and nothing is registered. The route echoed back is the canonical
+ * eia_dataframe_query for SQL. Left off, the call fetches one data page
+ * and nothing is registered. The route echoed back is the canonical
  * spelling the service resolved to, which is also what dataframe provenance
  * records.
  * @module mcp-server/tools/definitions/query-route.tool
@@ -16,6 +16,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { type ColumnRename, getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
+import { apiKeyRejected } from '@/services/eia/api-key-rejected.js';
 import { getEiaApiService } from '@/services/eia/eia-service.js';
 import { invertedRange, periodNotices, rolledWeekBound } from '@/services/eia/period-bounds.js';
 import type { EiaWarning } from '@/services/eia/types.js';
@@ -186,7 +187,7 @@ export const queryRouteTool = tool('eia_query_route', {
   inputAliases: { path: 'route', facets: 'filters', data: 'columns', limit: 'length' },
   title: 'Query EIA Route Data',
   description:
-    'Fetches data from a leaf route with optional facet filters, date range, frequency, and column selection. Use eia_describe_route first to discover valid facet IDs, facet values, column IDs, and frequency codes. Data values are strings in the response (EIA API returns all numeric values as strings, e.g. "9.13"); cast to DOUBLE in SQL when arithmetic is needed. Returns a preview inline and stages nothing by default — one upstream request, whatever total says. Pass stage: true to also page past the preview and stage the accumulated set as a DataCanvas table, then pass the returned dataset name to eia_dataframe_describe for its column names and eia_dataframe_query for SQL. Every dataset a tenant stages lands in the same canvas, so tables from different routes cross-join by name with nothing to thread between calls.',
+    'Fetches data from a leaf route with optional facet filters, date range, frequency, and column selection. Use eia_describe_route first to discover valid facet IDs, facet values, column IDs, and frequency codes. Data values are strings in the response (EIA API returns all numeric values as strings, e.g. "9.13"); cast to DOUBLE in SQL when arithmetic is needed. Returns a preview inline and stages nothing by default — one data page, whatever total says. Pass stage: true to also page past the preview and stage the accumulated set as a DataCanvas table, then pass the returned dataset name to eia_dataframe_describe for its column names and eia_dataframe_query for SQL. Every dataset a tenant stages lands in the same canvas, so tables from different routes cross-join by name with nothing to thread between calls.',
   annotations: { readOnlyHint: true, openWorldHint: false },
 
   input: z.object({
@@ -236,7 +237,9 @@ export const queryRouteTool = tool('eia_query_route', {
           .describe('A sort criterion.'),
       )
       .optional()
-      .describe('Result ordering.'),
+      .describe(
+        'Result ordering. On routes with a series facet, defaults to period desc then series asc. An explicit sort keeps its order and directions, followed by any missing default keys. If metadata or URI length prevents adding keys, notice explains the paging risk and appliedSort reports only the keys sent.',
+      ),
     offset: z
       .number()
       .int()
@@ -257,7 +260,7 @@ export const queryRouteTool = tool('eia_query_route', {
       .boolean()
       .default(false)
       .describe(
-        'Stage the matching rows as a DataCanvas table for SQL (default false). Off, the call makes one upstream request and returns the preview alone. On, the service pages past the preview up to the staging row cap this server sets and registers the accumulated rows, starting at offset, returning the handle in dataset — several extra upstream requests and seconds of latency on a large route, so turn it on when moving to analysis, not while exploring. Requires the server to have a canvas, which it does unless its operator turned it off; without one nothing is staged whatever this is set to.',
+        'Stage the matching rows as a DataCanvas table for SQL (default false). Off, the call fetches one data page and returns the preview alone. On, the service pages past the preview up to the staging row cap this server sets and registers the accumulated rows, starting at offset, returning the handle in dataset — several extra upstream requests and seconds of latency on a large route, so turn it on when moving to analysis, not while exploring. Requires the server to have a canvas, which it does unless its operator turned it off; without one nothing is staged whatever this is set to.',
       ),
   }),
 
@@ -286,7 +289,7 @@ export const queryRouteTool = tool('eia_query_route', {
       .number()
       .optional()
       .describe(
-        'Offset that continues right after the rows in data (offset + returned_count) — pass it as offset for the next page, with no gap or overlap. Present whenever rows remain past this page; absent on the last page.',
+        'Offset that continues right after the rows in data (offset + returned_count) — pass it as offset for the next page, keeping all other query parameters unchanged. Present whenever rows remain past this page; absent on the last page.',
       ),
     frequency: z.string().describe('Frequency of the returned data.'),
     date_format: z.string().describe('Period format for the returned data (e.g. "YYYY-MM").'),
@@ -294,7 +297,7 @@ export const queryRouteTool = tool('eia_query_route', {
       .string()
       .optional()
       .describe(
-        'Composed guidance for empty results or an offset past total, unmatched filter values in complete cached vocabularies, coarse date bounds and inline rows without a history marker whose periods have not ended in UTC, a weekly or four-week-average bound whose hour past 23 EIA read as a later day past a period date, which moves the range by a week (or, with no rows, how EIA read it), and requested/effective length when clamped. Suggestions leave nonempty filters and date bounds unchanged.',
+        'Composed guidance for empty results or an offset past total, unavailable sort keys or URI limits affecting paging, values missing from complete cached vocabularies or from a fully fetched nonempty comparison, coarse date bounds and inline rows without a history marker whose periods have not ended in UTC, a weekly or four-week-average bound whose hour past 23 EIA read as a later day past a period date, which moves the range by a week (or, with no rows, how EIA read it), and requested/effective length when clamped. Suggestions leave nonempty filters and date bounds unchanged.',
       ),
     dataset: z
       .string()
@@ -357,7 +360,7 @@ export const queryRouteTool = tool('eia_query_route', {
       )
       .optional()
       .describe(
-        'Echo of the result ordering as applied, when a sort was provided — the ordering that decided which rows a capped stage holds.',
+        'Order sent to EIA on every page, including default keys on routes with a series facet. This determines which rows a capped stage holds.',
       ),
     appliedOffset: z
       .number()
@@ -369,6 +372,7 @@ export const queryRouteTool = tool('eia_query_route', {
   enrichmentTrailer,
 
   errors: [
+    apiKeyRejected,
     {
       reason: 'upstream_invalid_response',
       thrownBy: 'service',
@@ -506,7 +510,7 @@ export const queryRouteTool = tool('eia_query_route', {
      * Staging is what makes the service page past the preview, and it needs
      * both the caller's opt-in and a canvas to register into — so both are
      * resolved before the query, not after. Without the opt-in the call costs
-     * one upstream request whatever `total` says.
+     * one data page whatever `total` says.
      */
     const bridge = getCanvasBridge();
     const stagingBridge = input.stage ? bridge : undefined;
@@ -595,9 +599,14 @@ export const queryRouteTool = tool('eia_query_route', {
               // Sort order decides which rows a stage that stops short of total
               // holds, so provenance without it cannot distinguish two opposite
               // orderings of the same query.
-              ...(input.sort !== undefined && input.sort.length > 0 && { sort: input.sort }),
+              ...(dataResp.appliedSort && { sort: dataResp.appliedSort }),
               offset: input.offset,
               length: input.length,
+            },
+            range: {
+              first_row: input.offset + 1,
+              last_row: input.offset + canvasRows.length,
+              total,
             },
             truncated: input.offset + canvasRows.length < total,
             ...(dataResp.accumulated?.capped && { maxRows: dataResp.accumulated.cap }),
@@ -754,7 +763,7 @@ export const queryRouteTool = tool('eia_query_route', {
       ...(input.end !== undefined && { appliedEnd: input.end }),
       ...(input.frequency !== undefined && { appliedFrequency: input.frequency }),
       ...(dataResp.appliedColumns && { appliedColumns: dataResp.appliedColumns }),
-      ...(input.sort !== undefined && input.sort.length > 0 && { appliedSort: input.sort }),
+      ...(dataResp.appliedSort && { appliedSort: dataResp.appliedSort }),
       appliedOffset: input.offset,
       appliedLength: input.length,
     });

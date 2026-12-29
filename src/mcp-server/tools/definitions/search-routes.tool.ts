@@ -24,8 +24,8 @@
  * ended in a complete corpus; `indexGaps` names what is missing when it did not,
  * and the next search retries an index pass named there.
  *
- * `truncated` is measured, not inferred: the service looks one match past the
- * cap, so a search that ends exactly at `limit` reads as complete. Each call
+ * `total_matches` counts the ranking before paging, so a page that ends
+ * exactly at the last match reads as complete. Each call
  * returns at most `SEARCH_RESULT_CAP`; a larger `limit` is served at the cap and
  * disclosed, or rejected when EIA_CLAMP_LIMITS is off (`count-limit.ts`).
  *
@@ -40,6 +40,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { apiKeyRecovery, apiKeyRejected } from '@/services/eia/api-key-rejected.js';
 import { getEiaApiService } from '@/services/eia/eia-service.js';
 import { MAX_SEARCHED_QUERY_LENGTH } from '@/services/eia/route-cache.js';
 import { clampCount, countSchema, modeDescription } from '../count-limit.js';
@@ -112,7 +113,15 @@ export const searchRoutesTool = tool('eia_search_routes', {
       .trim()
       .min(1, 'query must contain at least one non-whitespace character')
       .describe(
-        `Free-text search terms to match against route names and descriptions, or a legacy APIv1 series ID (e.g. "PET.RWTC.W": three or more dot-separated segments ending in a frequency code A, Q, M, W, D, H, HL, or 4; any case). Leading and trailing whitespace is ignored, and only the first ${MAX_SEARCHED_QUERY_LENGTH} characters are searched.`,
+        `Free-text search terms to match against route names and descriptions, or a legacy APIv1 series ID (e.g. "PET.RWTC.W": three or more dot-separated segments ending in a frequency code A, Q, M, W, D, H, HL, or 4; any case). Forecast, projection and outlook wording also searches STEO, AEO and IEO entries by measure. Leading and trailing whitespace is ignored, and only the first ${MAX_SEARCHED_QUERY_LENGTH} characters are searched.`,
+      ),
+    offset: z
+      .number()
+      .int()
+      .nonnegative()
+      .default(0)
+      .describe(
+        'Zero-based position in the ranked matches. Use next_offset to continue the same query. Warming and newly described facet values can change rankings between calls, even after indexComplete becomes true.',
       ),
     limit: countSchema('limit', 1, SEARCH_RESULT_CAP)
       .default(10)
@@ -125,6 +134,12 @@ export const searchRoutesTool = tool('eia_search_routes', {
   }),
 
   output: z.object({
+    offset: z.number().describe('Requested zero-based starting position in this ranking.'),
+    total_matches: z
+      .number()
+      .describe(
+        'Matches before paging on the current index. A resolved series ID counts as one match, even if EIA reports no data rows.',
+      ),
     results: z
       .array(
         z
@@ -142,7 +157,13 @@ export const searchRoutesTool = tool('eia_search_routes', {
             isLeaf: z
               .boolean()
               .describe(
-                'True when the route is a queryable leaf; false when it has sub-routes to browse.',
+                'True for a queryable leaf. False means a category unless unresolved is true.',
+              ),
+            unresolved: z
+              .literal(true)
+              .optional()
+              .describe(
+                'EIA metadata was unavailable. Browse this route directly to retry classification.',
               ),
             filter_hint: z
               .record(z.string(), z.string())
@@ -169,6 +190,12 @@ export const searchRoutesTool = tool('eia_search_routes', {
   }),
 
   enrichment: {
+    next_offset: z
+      .number()
+      .optional()
+      .describe(
+        'Pass as offset with the same query to continue. Present only when more matches follow.',
+      ),
     effectiveQuery: z
       .string()
       .describe(
@@ -192,7 +219,7 @@ export const searchRoutesTool = tool('eia_search_routes', {
       ),
     truncated: z
       .boolean()
-      .describe('True when more matches exist past the ones returned; false when these are all.'),
+      .describe('True when more matches follow this page. Use next_offset to continue.'),
     shown: z.number().describe('Number of results returned.'),
     cap: z
       .number()
@@ -213,6 +240,7 @@ export const searchRoutesTool = tool('eia_search_routes', {
   },
 
   errors: [
+    apiKeyRejected,
     {
       reason: 'upstream_invalid_response',
       thrownBy: 'service',
@@ -262,39 +290,46 @@ export const searchRoutesTool = tool('eia_search_routes', {
     const service = getEiaApiService();
     const limit = clampCount(ctx, 'eia_search_routes', 'limit', input.limit, SEARCH_RESULT_CAP);
     const cap = limit.applied;
-    const { results, hasMore, seriesId, seriesKey, status } = await service.search(
+    const { offset } = input;
+    const { results, totalMatches, seriesId, seriesKey, status } = await service.search(
       input.query,
       cap,
       ctx,
+      offset,
     );
 
     const gaps = [...status.incompleteRoutes, ...status.pendingPasses];
     const searched = input.query.slice(0, MAX_SEARCHED_QUERY_LENGTH);
 
+    const end = offset + results.length;
+    const hasMore = end < totalMatches;
     ctx.enrich.echo(searched);
     ctx.enrich({
       totalIndexed: status.size,
       shown: results.length,
       cap,
-      truncated: false,
+      truncated: hasMore,
+      ...(hasMore && { next_offset: end }),
       indexComplete: status.complete,
       ...(gaps.length > 0 && { indexGaps: gaps }),
     });
     let resultsNotice: string | undefined;
-    if (results.length === 0) {
+    if (totalMatches === 0) {
       resultsNotice = status.complete
         ? `No routes matched "${searched}". Try different search terms or use eia_browse_routes to explore the taxonomy.`
         : `No routes matched "${searched}", but part of the corpus is missing (see indexGaps) — a match may exist that was never scored. Try eia_browse_routes to explore the taxonomy directly.`;
+    } else if (offset >= totalMatches) {
+      resultsNotice = `The last valid offset is ${totalMatches - 1}. Retry with a smaller offset.`;
     } else if (hasMore) {
-      ctx.enrich({ truncated: true });
-      resultsNotice =
-        input.limit < SEARCH_RESULT_CAP
-          ? `More matches exist — narrow the query or raise limit (max ${SEARCH_RESULT_CAP}).`
-          : `More matches exist — one call returns at most ${SEARCH_RESULT_CAP}; narrow the query to reach the rest.`;
+      resultsNotice = `More matches exist${cap === SEARCH_RESULT_CAP ? ` — one call returns at most ${SEARCH_RESULT_CAP}` : ''}. Continue with the same query and offset=${end}.`;
     }
     let seriesIdNotice: string | undefined;
     switch (seriesId?.outcome) {
       case 'resolved':
+        if (offset > 0) {
+          seriesIdNotice = `Resolved APIv1 series ID ${seriesId.seriesId} to route ${seriesId.entry.route}${seriesId.empty ? ', but EIA reports no rows for that mapping' : ''}.`;
+          break;
+        }
         seriesIdNotice = seriesId.empty
           ? `Resolved APIv1 series ID ${seriesId.seriesId} to route ${seriesId.entry.route} through EIA's series lookup, but EIA reports no rows for that mapping, so eia_query_route with it returns none; search for the series by name, or use eia_describe_route with values_query to find its current ID.`
           : `Resolved APIv1 series ID ${seriesId.seriesId} to route ${seriesId.entry.route} through EIA's series lookup; pass filter_hint, frequency, and columns to eia_query_route.`;
@@ -304,6 +339,7 @@ export const searchRoutesTool = tool('eia_search_routes', {
         break;
       case 'failed':
         seriesIdNotice = `${seriesId.seriesId} has the shape of an APIv1 series ID, but looking it up failed${seriesId.reason ? ` (${seriesId.reason})` : ''}; these are text-search results${seriesId.retryable ? ' — retry to resolve the ID' : ''}.`;
+        if (seriesId.reason === apiKeyRejected.reason) seriesIdNotice += ` ${apiKeyRecovery}`;
         break;
     }
     const notice = [
@@ -321,12 +357,16 @@ export const searchRoutesTool = tool('eia_search_routes', {
     if (notice) ctx.enrich.notice(notice);
 
     return {
+      offset,
+      total_matches: totalMatches,
       results: results.map(({ entry, score }) => ({
         route: entry.route,
         name: entry.name,
         description: entry.description,
         score,
         isLeaf: entry.isLeaf,
+        ...(!entry.isLeaf &&
+          status.incompleteRoutes.includes(entry.route) && { unresolved: true as const }),
         ...(entry.filter_hint !== undefined && { filter_hint: entry.filter_hint }),
         ...(entry.frequency !== undefined && { frequency: entry.frequency }),
         ...(entry.columns !== undefined && { columns: entry.columns }),
@@ -337,16 +377,17 @@ export const searchRoutesTool = tool('eia_search_routes', {
   format: (result) => {
     const lines: string[] = [];
 
-    if (result.results.length === 0) {
+    const range = result.results.length
+      ? `${result.offset + 1}–${result.offset + result.results.length}`
+      : '0';
+    lines.push(`**${range} of ${result.total_matches} matches** (offset ${result.offset})\n`);
+    if (result.results.some((r) => r.unresolved)) {
       lines.push(
-        'No matching routes found. Try different search terms or browse with eia_browse_routes.',
+        'For [unknown] routes, metadata is unresolved. Browse each path with eia_browse_routes before relying on isLeaf.',
       );
-      return [{ type: 'text', text: lines.join('\n') }];
     }
-
-    lines.push(`**${result.results.length} result(s)**\n`);
     for (const r of result.results) {
-      const tag = r.isLeaf ? '[leaf]' : '[cat]';
+      const tag = r.unresolved ? '[unknown]' : r.isLeaf ? '[leaf]' : '[cat]';
       const weakMatch = r.score > WEAK_MATCH_SCORE ? ' ⚠ weak match' : '';
       lines.push(`${tag} **${r.route}** (score: ${r.score}${weakMatch})`);
       lines.push(`  ${r.name}`);

@@ -833,9 +833,9 @@ describe('describeRouteTool', () => {
 
       expect(noticeOf(result)).toBe(`${DATE} ${NAMED}`);
       expect(textOf(result)).toContain(`> ${DATE} ${NAMED}`);
-      // The column lines render as before; the notice carries the pointer.
+      // A missing unit has no trailing separator. The notice carries the pointer.
       expect(textOf(result)).toContain(
-        '- **average-heat-content** (Average Heat Content of Consumed Fuels) — \n',
+        '- **average-heat-content** (Average Heat Content of Consumed Fuels)\n',
       );
       expect(textOf(result)).toContain('- **generation** (Net Generation) — megawatthours');
     });
@@ -1002,6 +1002,44 @@ describe('describeRouteTool', () => {
         'names the field each eia_query_route row carries it in',
       );
     });
+  });
+
+  it('prints exact nonblank pairs once and keeps the original values, units and aliases', async () => {
+    const values = [
+      { id: 'GT', name: 'GT', alias: 'Gas turbine' },
+      { id: 'PV', name: 'PV', alias: '(PV) PV' },
+      { id: 'A=B', name: 'A=B' },
+      { id: 'OTH', name: 'other' },
+      { id: 'x', name: 'X' },
+      { id: 'P', name: 'P ' },
+      { id: ' ', name: ' ' },
+    ];
+    const columns = [
+      { id: 'county', alias: 'County', units: '' },
+      { id: 'generation', alias: 'Generation', units: 'MWh' },
+    ];
+    mockDescribe.mockResolvedValue({
+      ...FULL_META,
+      facets: [{ id: 'mover', description: 'Mover', values }],
+      dataColumns: columns,
+    });
+    const result = await runToolContract(describeRouteTool, { route: FULL_META.route });
+    expect(result.structuredContent).toMatchObject({
+      data_columns: columns,
+      facets: [{ values, value_count: 7, values_truncated: false }],
+      notice: expect.stringContaining('county has no unit'),
+    });
+    const text = result.content.map((c) => ('text' in c ? c.text : '')).join('\n');
+    expect(text).toContain('**county** (County)\n- **generation** (Generation) — MWh');
+    expect(text).toContain('GT (Gas turbine), PV, A=B=A=B, OTH=other, x=X, P=P , " "=" "');
+    expect(text.match(/standalone ID/g)).toHaveLength(1);
+    for (const values_offset of [2, 7]) {
+      const page = await runToolContract(describeRouteTool, {
+        route: FULL_META.route,
+        values_offset,
+      });
+      expect(JSON.stringify(page.content)).not.toContain('standalone ID');
+    }
   });
 
   describe('format()', () => {
@@ -1199,8 +1237,8 @@ describe('describeRouteTool', () => {
       expect(facetLine).toContain('" "=" "');
       expect(facetLine).not.toContain('FW,  = , PV');
       // Every other value is non-blank and must print unquoted.
-      expect(facetLine).toContain('FW=FW');
-      expect(facetLine).toContain('PV=PV');
+      expect(facetLine).toContain('FW, " "=" ", PV');
+      expect(facetLine).not.toMatch(/FW=FW|PV=PV/);
       expect(facetLine).not.toContain('"FW"');
     });
 
@@ -1336,6 +1374,114 @@ describe('describeRouteTool', () => {
   });
 
   describe('values_query', () => {
+    it('reports sibling matches before paging and suppresses spelling advice on any hit', async () => {
+      const route = 'natural-gas/move/poe2';
+      mockDescribe.mockResolvedValue({
+        ...FULL_META,
+        route,
+        facets: [
+          { id: 'duoarea', description: 'Area', values: [{ id: 'YFPT', name: 'NA' }] },
+          {
+            id: 'series',
+            description: 'Series',
+            values: [
+              { id: 'A', name: 'Freéport' },
+              { id: 'B', name: 'LNG', alias: 'Freeport TX' },
+            ],
+          },
+          { id: 'port', description: 'Port', values: [{ id: 'Freeport', name: 'TX' }] },
+          { id: 'unknown', description: 'Unavailable', values: [{ id: 'x', name: 'Freeport' }] },
+        ],
+        unfetchedFacets: ['unknown'],
+        stale: { route: false, facets: [{ id: 'port', fetchedAt: 0 }] },
+      });
+      const args = { route, values_query: 'Freeport', values_limit: 1, values_offset: 4 };
+      const selected = await runToolContract(describeRouteTool, { ...args, facet: 'duoarea' });
+      expect(mockDescribe).toHaveBeenCalledTimes(1);
+      expect(selected.structuredContent).toMatchObject({
+        facets: [{ id: 'duoarea', values: [], values_matched: 0 }],
+      });
+      for (const surface of [selected.content, selected.structuredContent]) {
+        const text = JSON.stringify(surface);
+        expect(text).toContain('series (2)');
+        expect(text).toContain('port (1, cached');
+        expect(text).toContain('without facet');
+        expect(text).not.toMatch(/unknown|differently spelled/);
+      }
+      const all = await runToolContract(describeRouteTool, args);
+      expect(all.structuredContent).toMatchObject({
+        notice: expect.stringContaining('last valid offset 1'),
+      });
+      expect(JSON.stringify(all)).not.toMatch(/differently spelled|without facet/);
+      const hit = await runToolContract(describeRouteTool, {
+        ...args,
+        facet: 'series',
+        values_offset: 0,
+      });
+      expect(JSON.stringify(hit)).not.toMatch(/without facet|differently spelled/);
+    });
+
+    it.each([true, false])('spelling advice on a miss, sibling fetched: %s', async (available) => {
+      const route = FULL_META.route;
+      mockDescribe.mockResolvedValue({
+        ...FULL_META,
+        facets: [...FULL_META.facets, { id: 'sectorid', description: 'Sector', values: [] }],
+        unfetchedFacets: available ? [] : ['sectorid'],
+      });
+      const args = { route, values_query: 'Califronia', values_offset: 2 };
+      const selected = await runToolContract(describeRouteTool, { ...args, facet: 'stateid' });
+      const all = await runToolContract(describeRouteTool, args);
+      for (const result of [selected, all]) {
+        expect(result.isError).not.toBe(true);
+        for (const surface of [result.content, result.structuredContent]) {
+          const text = JSON.stringify(surface);
+          expect(text.includes('differently spelled')).toBe(available);
+          expect(text.includes('without facet')).toBe(result === selected);
+          expect(text).not.toContain('Matching values in other facets');
+        }
+      }
+    });
+
+    it('qualifies partial sibling hits and keeps complete-miss advice distinct', async () => {
+      const route = 'international';
+      mockDescribe.mockResolvedValue({
+        ...FULL_META,
+        route,
+        facets: [
+          { id: 'countryRegionId', description: 'Country', values: [] },
+          { id: 'productId', description: 'Product', values: [{ id: '1', name: 'Oil' }] },
+        ],
+      });
+      const args = { route, facet: 'countryRegionId', values_query: 'oil' };
+      const result = await runToolContract(describeRouteTool, args);
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining('productId (1, partial list)'),
+      });
+      const miss = await runToolContract(describeRouteTool, { route, values_query: 'zzzzz' });
+      expect(JSON.stringify(miss.content)).toContain('differently spelled');
+      expect(JSON.stringify(miss)).not.toContain('without facet');
+    });
+
+    it('finds a sibling by balancing-authority acronym without expanding a single-facet miss', async () => {
+      const route = 'electricity/rto/region-data';
+      const type = { id: 'type', description: 'Type', values: [] };
+      mockDescribe.mockResolvedValue({
+        ...FULL_META,
+        route,
+        facets: [
+          type,
+          { id: 'respondent', description: 'BA', values: [{ id: 'ERCO', name: 'Texas' }] },
+        ],
+      });
+      const args = { route, facet: 'type', values_query: 'ercot' };
+      const hit = await runToolContract(describeRouteTool, args);
+      expect(JSON.stringify(hit.content)).toContain('respondent (1)');
+      mockDescribe.mockResolvedValue({ ...FULL_META, route, facets: [type] });
+      const miss = await runToolContract(describeRouteTool, args);
+      expect(JSON.stringify(miss.content)).toContain('differently spelled');
+      expect(JSON.stringify(miss)).not.toContain('without facet');
+    });
+
     it.each([
       ["Cote d'Ivoire", 1],
       ['Côte  d’Ivoire', 1],

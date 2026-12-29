@@ -22,6 +22,8 @@
 export interface BatteryQuery {
   /** null requires the route itself. Omit to accept any hit on the route. */
   filter?: Record<string, string> | null;
+  /** A related measure in first place still gives a wrong answer. */
+  first?: true;
   /** Why this query is in the battery. */
   note: string;
   query: string;
@@ -104,6 +106,38 @@ export const ON_TARGET: readonly BatteryQuery[] = [
     route: 'steo',
     note: 'A STEO series name — the entry class that crowds out everything else on short queries.',
   },
+  ...(
+    [
+      ['gasoline price forecast', 'MGWHUUS'],
+      ['electricity price projection', 'ELWHU_NW'],
+      ['solar generation projection', 'SOEPTOT'],
+      ['projected solar generation', 'SOEPTOT'],
+      ['solar generation outlook', 'SOEPTOT'],
+      ['solar generation forecast Texas', 'SOEPGEN_TX'],
+      ['wind generation forecast', 'WNCMGEN_US'],
+      ['forecast crude oil prices', 'RAIMUUS'],
+      ['forecast natural gas prices', 'NGHHMCF'],
+      ['projected natural gas prices', 'NGHHMCF'],
+      ['forecast wind generation TWh', 'WNCMGEN_US'],
+      ['wind generation share forecast', 'WNEPSHR_US'],
+      ['solar electricity generation forecast', 'SOEPTOT'],
+      ['nuclear electricity generation forecast', 'NUEPTOT'],
+      ['projected coal prices', 'CLEUDUS'],
+    ] as const
+  ).map(([query, seriesId]) => ({
+    query,
+    route: 'steo',
+    filter: { seriesId },
+    first: true as const,
+    note: 'Check the leading forecast series, including the measure and any region.',
+  })),
+  ...['electricity demand forecast', 'day-ahead demand forecast'].map((query) => ({
+    query,
+    route: 'electricity/rto/daily-region-data',
+    first: true as const,
+    filter: null,
+    note: 'RTO routes publish demand forecasts directly.',
+  })),
   {
     query: 'motor gasoline total consumption',
     route: 'seds',
@@ -247,6 +281,8 @@ export const ON_TARGET: readonly BatteryQuery[] = [
  * answer. A battery of long nonsense alone would flatter any mechanism.
  */
 export const OFF_TARGET: readonly BatteryQuery[] = [
+  { query: 'weather forecast', note: 'Forecast wording alone carries no energy measure.' },
+  { query: 'ticket prices forecast', note: 'Outlook context cannot supply a missing subject.' },
   {
     query: 'airline ticket prices',
     note: 'Near-miss — "prices" is everywhere in the corpus, the subject is not in it at all.',

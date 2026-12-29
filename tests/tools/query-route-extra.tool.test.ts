@@ -485,6 +485,14 @@ describe('queryRouteTool — additional coverage', () => {
         'pass end "2024-02-29"',
       ],
       [
+        'four-week-average',
+        '2026-12-20',
+        '2026-12-01',
+        'selects 2026-12-20',
+        'which selects 2026-12-01',
+        'Swap start and end.',
+      ],
+      [
         'weekly',
         '2024-02-06',
         '2024-02-05',
@@ -543,6 +551,7 @@ describe('queryRouteTool — additional coverage', () => {
 
     it.each([
       ['ordered bounds', 'monthly', '2023-01', '2023-06'],
+      ['ordered weekly dates', 'four-week-average', '2025-01-04', '2025-01-05'],
       ['an unparseable start', 'monthly', 'June 2023', '2023-01'],
       ['an unparseable end', 'monthly', '2023-06', '2023/01'],
       ['an out-of-range month', 'monthly', '2023-13', '2023-01'],
@@ -1828,7 +1837,7 @@ describe('queryRouteTool — additional coverage', () => {
 
     it('carries sort into the staged dataframe provenance and the enrichment echo', async () => {
       const mockRegister = stagingBridge();
-      mockQuery.mockResolvedValue(BASE_RESPONSE);
+      mockQuery.mockResolvedValue({ ...BASE_RESPONSE, appliedSort: SORT });
 
       const ctx = createMockContext({ errors: queryRouteTool.errors });
       const input = queryRouteTool.input.parse({
@@ -1844,6 +1853,19 @@ describe('queryRouteTool — additional coverage', () => {
       expect(mockQuery.mock.calls[0]?.[1].sort).toEqual(SORT);
       expect(mockRegister.mock.calls[0]?.[1].queryParams.sort).toEqual(SORT);
       expect(getEnrichment(ctx).appliedSort).toEqual(SORT);
+    });
+
+    it('records the full effective order when the service breaks ties', async () => {
+      const register = stagingBridge();
+      const appliedSort = [...SORT, { column: 'series', direction: 'asc' }];
+      mockQuery.mockResolvedValue({ ...BASE_RESPONSE, route: 'petroleum/pri/gnd', appliedSort });
+      const result = await runToolContract(queryRouteTool, {
+        route: 'petroleum/pri/gnd',
+        stage: true,
+        sort: SORT,
+      });
+      expect(register.mock.calls[0]?.[1].queryParams.sort).toEqual(appliedSort);
+      expect(result.structuredContent).toMatchObject({ appliedSort });
     });
 
     it('records no param the caller omitted', async () => {

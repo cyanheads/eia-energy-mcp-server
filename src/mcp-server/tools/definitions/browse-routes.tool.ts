@@ -8,12 +8,13 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { apiKeyRejected } from '@/services/eia/api-key-rejected.js';
 import { getEiaApiService } from '@/services/eia/eia-service.js';
 
 export const browseRoutesTool = tool('eia_browse_routes', {
   title: 'Browse EIA Routes',
   description:
-    'Lists child routes under a given path in the EIA dataset taxonomy. Start with no path to get the 14 top-level categories (electricity, petroleum, natural-gas, steo, aeo, ieo, seds, etc.), then drill into subcategories. Each result includes an isLeaf flag — leaf routes are queryable endpoints; non-leaf routes have children to browse. When isLeaf is true on the browsed path itself, switch to eia_describe_route. The first call after server start waits up to 20s for the route tree to warm, then answers from EIA directly.',
+    'Lists child routes under a given path in the EIA dataset taxonomy. Start with no path to get the 14 top-level categories (electricity, petroleum, natural-gas, steo, aeo, ieo, seds, etc.), then drill into subcategories. Query leaves and browse categories. An [unknown] child has unresolved: true because its metadata request failed. Browse that path directly to retry. When isLeaf is true on the browsed path itself, switch to eia_describe_route. The first call after server start waits up to 20s for the route tree to warm, then answers from EIA directly.',
   annotations: { readOnlyHint: true, openWorldHint: false },
   inputAliases: { route: 'path' },
 
@@ -37,10 +38,18 @@ export const browseRoutesTool = tool('eia_browse_routes', {
             description: z.string().describe('Route description.'),
             route: z
               .string()
-              .describe('Full route path usable in eia_describe_route or eia_query_route.'),
+              .describe(
+                'Full path for browsing, or for eia_describe_route and eia_query_route on a leaf.',
+              ),
             isLeaf: z
               .boolean()
-              .describe('True when this child is a queryable leaf route with data.'),
+              .describe(
+                'True for a queryable leaf. False means a category unless unresolved is true.',
+              ),
+            unresolved: z
+              .literal(true)
+              .optional()
+              .describe('The metadata fetch failed, so the child’s type is unknown.'),
           })
           .describe('A child route entry.'),
       )
@@ -53,6 +62,7 @@ export const browseRoutesTool = tool('eia_browse_routes', {
   }),
 
   errors: [
+    apiKeyRejected,
     {
       reason: 'upstream_invalid_response',
       thrownBy: 'service',
@@ -104,9 +114,23 @@ export const browseRoutesTool = tool('eia_browse_routes', {
     },
   ],
 
-  handler(input, ctx) {
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe('Paths whose metadata could not be fetched and how to retry them.'),
+  },
+
+  async handler(input, ctx) {
     ctx.log.info('Executing eia_browse_routes', { path: input.path });
-    return getEiaApiService().browse(input.path, ctx);
+    const result = await getEiaApiService().browse(input.path, ctx);
+    const unknown = result.children.filter((child) => child.unresolved).map((child) => child.route);
+    if (unknown.length) {
+      ctx.enrich.notice(
+        `EIA metadata was unavailable for ${unknown.join(', ')}. Call eia_browse_routes with each affected path to retry.`,
+      );
+    }
+    return result;
   },
 
   format: (result) => {
@@ -123,8 +147,13 @@ export const browseRoutesTool = tool('eia_browse_routes', {
       lines.push(`Children of ${label} (${result.children.length}):\n`);
     }
 
+    if (result.children.some((c) => c.unresolved)) {
+      lines.push(
+        'For [unknown] routes, metadata is unresolved. A false isLeaf flag here does not establish a category.',
+      );
+    }
     for (const c of result.children) {
-      const tag = c.isLeaf ? '[leaf]' : '[cat]';
+      const tag = c.unresolved ? '[unknown]' : c.isLeaf ? '[leaf]' : '[cat]';
       lines.push(`${tag} **${c.route}** (${c.id}) — ${c.name}`);
       if (c.description) lines.push(`  ${c.description}`);
     }

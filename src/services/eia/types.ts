@@ -4,7 +4,7 @@
  * @module services/eia/types
  */
 
-/** A single entry in the EIA route tree (not yet classified as leaf/category). */
+/** A child returned by browse. A failed metadata fetch leaves its type unknown. */
 export interface RouteEntry {
   description: string;
   id: string;
@@ -12,6 +12,7 @@ export interface RouteEntry {
   isLeaf: boolean;
   name: string;
   route: string;
+  unresolved?: true;
 }
 
 /** Full route tree node as returned by the EIA v2 API browse endpoint. */
@@ -183,6 +184,8 @@ export interface AccumulatedRows {
    * not have landed in the time left, or it stalled past the deadline.
    */
   timedOut?: true;
+  /** A later page's offset or length pushed the request past EIA's URI limit. */
+  uriTooLong?: true;
 }
 
 /** Response from /v2/{route}/data/. */
@@ -198,10 +201,12 @@ export interface DataResponse {
    * named, in which case every data column was requested.
    */
   appliedColumns?: string[];
+  /** Sort keys sent on every page, including any period and series tiebreakers. */
+  appliedSort?: Array<{ column: string; direction: 'asc' | 'desc' }>;
   data: DataRow[];
   dateFormat: string;
   frequency: string;
-  /** Advisory diagnostics from complete cached facet vocabularies; never alter filters. */
+  /** Query ordering, paging and filter diagnostics. */
   notices?: string[];
   /**
    * The route the query resolved to, in canonical spelling — no leading,

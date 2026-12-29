@@ -15,6 +15,7 @@ import { describeRouteTool } from './mcp-server/tools/definitions/describe-route
 import { queryRouteTool } from './mcp-server/tools/definitions/query-route.tool.js';
 import { searchRoutesTool } from './mcp-server/tools/definitions/search-routes.tool.js';
 import { initCanvasBridge } from './services/canvas-bridge/canvas-bridge.js';
+import { closeSqlParser } from './services/canvas-bridge/sql-sources.js';
 import { initEiaApiService, shutdownEiaApiService } from './services/eia/eia-service.js';
 
 parseConfig();
@@ -80,7 +81,8 @@ await createApp({
     initCanvasBridge(core.canvas);
   },
   // The route-index warm outlives the request that starts it, so shutdown is what ends it.
-  teardown() {
+  async teardown() {
     shutdownEiaApiService();
+    await closeSqlParser();
   },
 });

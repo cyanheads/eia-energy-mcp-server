@@ -26,6 +26,7 @@ import {
   listVocabularyFacets,
   markIndexPassSettled,
   replaceNode,
+  searchPage,
   searchRoutes,
 } from '@/services/eia/route-cache.js';
 import type { Facet, RawRouteNode, SearchIndexEntry } from '@/services/eia/types.js';
@@ -110,6 +111,102 @@ describe('search comparison', () => {
       expect(searchRoutes(q, 1)[0]?.entry.filter_hint).toEqual({ seriesId: 'COPRPUS' });
   });
 
+  it('keeps generation, shares and regional forecasts distinct across outlook terms', () => {
+    initRouteCache([{ id: 'other', name: 'Housing starts' }], []);
+    indexNamedSeries('steo_series', [
+      { id: 'SOEPSHR_US', name: 'Utility-scale solar share of U.S. electricity generation' },
+      { id: 'SOEPTOT', name: 'Electric Power Sector Generation from Large-Scale Solar' },
+      {
+        id: 'SOEPGEN_TX',
+        name: 'Electric power sector net generation from utility-scale solar, Texas (ERCOT)',
+      },
+      { id: 'SOEPCAPX_US', name: 'Electric Power Sector Large-Scale Solar Net Summer Capacity' },
+      { id: 'MGWHUUS', name: 'Refiner Wholesale Gasoline Price' },
+      { id: 'WNEPSHR_US', name: 'Wind share of U.S. electricity generation' },
+      { id: 'WNCMGEN_US', name: 'Commercial sector net generation from wind, United States' },
+    ]);
+    for (const [query, seriesId] of [
+      ['solar generation projection', 'SOEPTOT'],
+      ['projected solar generation', 'SOEPTOT'],
+      ['solar generation outlook', 'SOEPTOT'],
+      ['solar generation forecast Texas', 'SOEPGEN_TX'],
+      ['solar share of generation forecast', 'SOEPSHR_US'],
+      ['wind generation forecasts', 'WNCMGEN_US'],
+      ['gasoline price projections', 'MGWHUUS'],
+    ] as const) {
+      const hit = searchRoutes(query, 1)[0];
+      expect(hit?.entry.filter_hint, query).toEqual({ seriesId });
+      expect(hit?.score, query).toBeLessThanOrEqual(WEAK_MATCH_SCORE);
+    }
+    expect(searchRoutes('weather forecast', 10)).toEqual([]);
+  });
+
+  describe('outlook measure evidence', () => {
+    beforeEach(() => {
+      initRouteCache(
+        [
+          { id: 'natural-gas', name: 'Natural Gas Prices' },
+          {
+            id: 'electricity',
+            name: 'Electricity',
+            routes: [{ id: 'rto', name: 'Demand, Demand Forecast, Generation, and Interchange' }],
+          },
+        ],
+        [],
+      );
+      indexNamedSeries('steo_series', [
+        { id: 'COUNPUS', name: 'Crude Oil Adjustment' },
+        { id: 'GDPDIUS', name: 'GDP Implicit Price Deflator' },
+        { id: 'SOEPCAPX_US', name: 'Electric Power Sector Large-Scale Solar Net Summer Capacity' },
+        { id: 'RAIMUUS', name: 'Imported Crude Oil Price' },
+        { id: 'NGRCUUS_RP', name: 'Real Natural Gas Price Residential Sector, U.S. Average' },
+        { id: 'NGMPPUS', name: 'Natural Gas Total Marketed Production' },
+        { id: 'WNTOGEN_US', name: 'Net generation from wind, all sectors, United States' },
+        { id: 'WNEPSHR_US', name: 'Wind share of U.S. electricity generation' },
+        {
+          id: 'TSEOTWH',
+          name: 'Total Net Generation of Electricity from Large-Scale Power Plants, All Sectors, United States',
+        },
+      ]);
+    });
+
+    it('keeps explicit shares and ordinary natural gas prices', () => {
+      expect(searchRoutes('natural gas prices', 1)[0]?.entry.route).toBe('natural-gas');
+      expect(searchRoutes('wind generation share forecast', 1)[0]?.entry.filter_hint).toEqual({
+        seriesId: 'WNEPSHR_US',
+      });
+    });
+
+    it.each([
+      ['forecast crude oil prices', 'RAIMUUS'],
+      ['projected natural gas prices', 'NGRCUUS_RP'],
+      ['natural gas price outlook', 'NGRCUUS_RP'],
+      ['wind electricity generation forecast', 'WNTOGEN_US'],
+      ['forecast wind generation TWh', 'WNTOGEN_US'],
+      ['solar generation capacity forecast', 'SOEPCAPX_US'],
+      ['projected total electricity generation', 'TSEOTWH'],
+    ])('retains the subject and measure for %s', (query, seriesId) => {
+      const hit = searchRoutes(query, 1)[0];
+      expect(hit?.entry.filter_hint).toEqual({ seriesId });
+      expect(hit?.score).toBeLessThanOrEqual(WEAK_MATCH_SCORE);
+    });
+
+    it('distinguishes price forecasts from price deflators', () => {
+      expect(searchRoutes('forecast prices', 1)[0]?.entry.filter_hint).toEqual({
+        seriesId: 'RAIMUUS',
+      });
+      expect(searchRoutes('forecast GDP price deflator', 1)[0]?.entry.filter_hint).toEqual({
+        seriesId: 'GDPDIUS',
+      });
+    });
+
+    it('isolates the term list from a returned page', () => {
+      const hit = searchRoutes('WNTOGEN_US', 1)[0];
+      hit?.entry.terms?.splice(0);
+      expect(searchRoutes('WNTOGEN_US', 1)[0]?.entry.terms).toEqual(['WNTOGEN_US']);
+    });
+  });
+
   it('indexes each shared series key from both warm and describe', () => {
     initRouteCache([], []);
     const facet = {
@@ -125,6 +222,35 @@ describe('search comparison', () => {
       ['petroleum/stoc/wstk', { series: 'W_EPC0_SAX_YCUOK_MBBL' }],
       ['petroleum/sum/sndw', { series: 'W_EPC0_SAX_YCUOK_MBBL' }],
     ]);
+  });
+
+  it('distinguishes outlook families from similar paths and reaches facets added by describe', () => {
+    initRouteCache(
+      [
+        { id: 'aeo', name: 'Annual Energy Outlook', routes: [{ id: '2026', name: '2026' }] },
+        { id: 'ieo', name: 'International Energy Outlook', routes: [{ id: '2023', name: '2023' }] },
+        { id: 'steo', name: 'Short-Term Energy Outlook' },
+        { id: 'aeolia', name: 'Aeolia' },
+        { id: 'production', name: 'Production' },
+      ],
+      [],
+    );
+    for (const query of ['forecast', 'projection', 'outlooks']) {
+      const routes = searchRoutes(query, 10).map(({ entry }) => entry.route);
+      expect(routes.slice(0, 3).sort(), query).toEqual(['aeo', 'ieo', 'steo']);
+    }
+    for (const [route, name] of [
+      ['aeo/2026', 'Pacific'],
+      ['ieo/2023', 'Atlantic'],
+    ] as const) {
+      indexFacetValues(route, [
+        { id: 'region', description: 'Region', values: [{ id: 'X', name }] },
+      ]);
+      expect(searchRoutes(`${name} forecast`, 1)[0]?.entry).toMatchObject({
+        route,
+        filter_hint: { region: 'X' },
+      });
+    }
   });
 
   it('folds indexed text and queries without changing results', () => {
@@ -365,10 +491,17 @@ describe('route-cache', () => {
         );
       });
 
-      it('keeps separate rankings per limit and per mode', () => {
+      it('shares a ranking across offsets and limits but keeps the modes separate', () => {
         initRouteCache(SAMPLE_TREE, []);
+        const search = vi.spyOn(Fuse.prototype, 'search');
         expect(searchRoutes('electricity', 1)).toHaveLength(1);
+        const calls = search.mock.calls.length;
         expect(searchRoutes('electricity', 5)).toHaveLength(2);
+        expect(searchPage('electricity', 3, 1)).toMatchObject({
+          totalMatches: 2,
+          results: [{ entry: { route: 'electricity/retail-sales' } }],
+        });
+        expect(search.mock.calls.length).toBe(calls);
 
         // No entry reads like the whole phrase, so the phrase pass scores the
         // gasoline leaf worse than the term pass the combined mode adds.

@@ -12,7 +12,7 @@
  * What the summary reports:
  *
  *   • **recall** — on-target queries whose expected route appears in the top
- *     `--limit` results.
+ *     `--limit` results, or first for a query requiring the leading hit.
  *   • **worst on-target** — the highest (worst) score among on-target queries
  *     that did surface their route. Read it within a mode, not across two: a
  *     mode that surfaces fewer routes is scored over fewer queries, so a lower
@@ -130,7 +130,8 @@ async function loadCorpus(corpus: string | undefined, snapshot: string | undefin
 function run(entry: BatteryQuery, mode: Mode, limit: number): Outcome {
   const results = searchRoutes(entry.query, limit, mode);
   const hitRank = results.findIndex(
-    ({ entry: hit }) =>
+    ({ entry: hit }, position) =>
+      (!entry.first || position === 0) &&
       hit.route === entry.route &&
       (entry.filter === undefined || isDeepStrictEqual(hit.filter_hint ?? null, entry.filter)),
   );

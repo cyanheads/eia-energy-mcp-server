@@ -232,6 +232,48 @@ describe('a cold browse, describe, or query answers within a bounded wait (#74)'
     expect(isRouteCacheReady()).toBe(false);
   });
 
+  it.each(['live', 'cached'])(
+    'marks unresolved children on a %s browse and clears them after repair',
+    async (mode) => {
+      const bodies = coldBodies();
+      const leaf = bodies['electricity/retail-sales'];
+      delete bodies['electricity/retail-sales'];
+      const eia = stubEia(bodies);
+      const release = mode === 'live' ? eia.hold('') : undefined;
+      const browse = () => runToolContract(browseRoutesTool, { path: 'electricity' });
+      const pending = browse();
+      await vi.advanceTimersByTimeAsync(ROUTE_WARM_BUDGET_MS);
+      const unresolved = await pending;
+      expect(unresolved.structuredContent).toMatchObject({
+        children: [
+          { isLeaf: false, unresolved: true },
+          { route: 'electricity/rto', isLeaf: false },
+        ],
+        notice: expect.stringContaining('electricity/retail-sales'),
+      });
+      const text = JSON.stringify(unresolved.content);
+      expect(text).toContain('[unknown] **electricity/retail-sales**');
+      expect(text).toContain('[cat] **electricity/rto**');
+      expect(text).toContain('eia_browse_routes');
+      release?.();
+      await vi.advanceTimersByTimeAsync(0);
+      const search = () => runToolContract(searchRoutesTool, { query: 'retail sales' });
+      const hit = await search();
+      expect(hit.structuredContent).toMatchObject({
+        results: expect.arrayContaining([
+          expect.objectContaining({ route: 'electricity/retail-sales', unresolved: true }),
+        ]),
+      });
+      expect(JSON.stringify(hit.content)).toContain('[unknown] **electricity/retail-sales**');
+      bodies['electricity/retail-sales'] = leaf;
+      await runToolContract(browseRoutesTool, { path: 'electricity/retail-sales' });
+      const repaired = await browse();
+      expect(JSON.stringify(repaired)).not.toMatch(/unresolved|\[unknown\]/);
+      expect(JSON.stringify(repaired.content)).toContain('[leaf] **electricity/retail-sales**');
+      expect(JSON.stringify(await search())).not.toMatch(/unresolved|\[unknown\]/);
+    },
+  );
+
   it('browses a nested category live, past the first level', async () => {
     const eia = stubEia(coldBodies());
     eia.hold('');

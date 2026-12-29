@@ -4,7 +4,7 @@ description: Gates for answering U.S. energy questions with the eia_* tools (EIA
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -37,7 +37,7 @@ Use these routes to check the scope of a search result.
 | `natural-gas/cons/sum`, `natural-gas/pri/sum` | `duoarea` | `STX` | `NUS` |
 | `seds` | `stateId` | `TX` | `US` |
 
-  Petroleum `duoarea` codes name hubs and regions instead (`YCUOK` is Cushing, OK). `eia_describe_route` names most of them `NA`, so `values_query` finds them by code, not place; read the place from a row's `series-description`. To join natural-gas rows to electricity rows on state, match `duoarea = 'S' || stateid`.
+  On petroleum and natural-gas routes, a `duoarea` label can be `NA` or a country code. Search all facets by place name with `values_query` and check `series`. For example, Freeport on `natural-gas/move/poe2` appears in the series names. To join state-level gas rows to electricity rows, match `duoarea = 'S' || stateid`.
 - **Balancing authorities filter by EIA code, not ISO/RTO acronym.** ERCOT is `respondent: "ERCO"`, CAISO is `CISO` (and the legacy `CA` on `electricity/operating-generator-capacity`'s `balancing_authority_code`), NYISO `NYIS`, ISO-NE `ISNE`, SPP both `SWPP` and `SWPW`; MISO and PJM are their own codes. `eia_search_routes` and `values_query` on the `respondent`, `fromba`, `toba`, `parent`, and `balancing_authority_code` facets take the acronym and return the code. The `electricity/rto` respondent list also carries regions that are not balancing authorities (`CAL`, `NY`, `TEX`, `US48`; alias `Region: …`).
 - **Sector is a facet on some routes and part of the process or series on others.** Residential is `sectorid: "RES"` on `electricity/retail-sales`, `process: "VRS"` on `natural-gas/cons/sum`, and a distinct `seriesId` on `steo` and `seds`.
 - **`seriesId` names one series; its description may not.** In `seds`, two IDs can share a description and differ only in unit (`PACCB` in Billion Btu, `PACCP` in thousand barrels, both "All petroleum products consumed by the commercial sector"). Pick by ID and check the unit column. The same holds for `msn` on `total-energy`, where `BMACBUS` and `REACBUS` share one name.
@@ -55,6 +55,7 @@ Use these routes to check the scope of a search result.
 - **Null is missing, and zero can mean no activity.** A withheld or unavailable value arrives as `null` (the 2023 Texas wellhead price on `natural-gas/pri/sum`); never report it as 0, and say how many rows were null when a comparison skips them. The transportation sector on `electricity/retail-sales` reports `"0"` for price, sales, revenue, and customers where a state has none (Alaska, 2023), so exclude zero-sales rows before averaging a price.
 - **Check the history marker before reporting observations.** `ieo/2023` carries both `HISTORIC` and `PROJECTION` rows. A projection can cover a year that has already ended. On `steo`, where the rows lack that marker, check the latest observed month independently. An unfinished period may contain estimates or forecasts. A completed period alone cannot establish that a value was observed.
 - **Sorting is numeric.** EIA's `sort` orders value columns as numbers despite the string values, so a descending sort with a small `length` answers a top-N question without staging, once the total rows above are filtered out.
+- **Check the comparison set.** A valid filter can have no rows for the dates you requested. A complete query can flag missing values in its notice. On partial pages, check the IDs across all pages yourself. Keep generator codes verbatim. `01` and `1` can identify different generators.
 
 ## Workflows
 
@@ -64,4 +65,4 @@ Use these routes to check the scope of a search result.
 
 **Top N across states or plants.** Describe → filter out total rows (Gates) → `eia_query_route` with `sort` descending on the measure and `length` set to N.
 
-**Comparison or arithmetic across many rows or routes.** Stage the rows: `eia_query_route` with `stage: true` returns a `dataset` name (`df_<id>`). Call `eia_dataframe_describe` with that name for the staged table's columns — hyphens become underscores (`area-name` → `area_name`, `price-units` → `price_units`) — then `eia_dataframe_query` with a read-only SELECT. Cast staged EIA strings with `CAST(value AS DOUBLE)` before doing math or sorting numerically. A SQL result saved with `register_as` keeps its DuckDB types. For a sum or ranking over the entire result, stage from offset 0 and check that `row_count` equals `total`. At a nonzero offset, `offset + row_count = total` covers only the final portion. If staging stops early, `canvas_preview_note` gives the offset to resume from. Tables staged from different routes join by name in one statement (natural-gas `duoarea` to electricity `stateid` as in Identifiers). Staged tables expire; a query that names a table extends it.
+**Comparison or arithmetic across many rows or routes.** Stage the rows: `eia_query_route` with `stage: true` returns a `dataset` name (`df_<id>`). Call `eia_dataframe_describe` with that name for the staged table's columns — hyphens become underscores (`area-name` → `area_name`, `price-units` → `price_units`) — then `eia_dataframe_query` with a read-only SELECT. Cast staged EIA strings with `CAST(value AS DOUBLE)` before doing math or sorting numerically. A SQL result saved with `register_as` keeps its DuckDB types. Before summing or ranking, check `staged_range` in describe. It should start at row 1 and end at `total`. A final suffix can have `truncated: false` and still miss earlier rows. For a saved SQL result, inspect `partial_sources` and `coverage_unknown`. SQL `truncated` only tells you whether the result hit its row limit. If staging stops early, `canvas_preview_note` gives the offset to resume from. Tables staged from different routes join by name in one statement (natural-gas `duoarea` to electricity `stateid` as in Identifiers). Staged tables expire; a query that names a table extends it.

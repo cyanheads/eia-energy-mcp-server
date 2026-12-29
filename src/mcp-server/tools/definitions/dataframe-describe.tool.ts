@@ -11,6 +11,13 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
+import { describeRange } from '../describe-range.js';
+
+const stagedRange = z.object({
+  first_row: z.number().describe('First staged row, counting from one in the upstream result.'),
+  last_row: z.number().describe('Last staged row, inclusive.'),
+  total: z.number().describe('Total matching rows reported by EIA.'),
+});
 
 export const dataframeDescribeTool = tool('eia_dataframe_describe', {
   title: 'Describe EIA Dataframes',
@@ -70,6 +77,27 @@ export const dataframeDescribeTool = tool('eia_dataframe_describe', {
                 'ISO 8601 expiry, extended each time an eia_dataframe_query statement references this dataframe. Reading it here does not extend it. Absent when the dataframe carries no expiry of its own and follows the canvas lifecycle.',
               ),
             row_count: z.number().describe('Rows materialized in the dataframe.'),
+            staged_range: stagedRange
+              .optional()
+              .describe('Rows of the original EIA result staged by eia_query_route.'),
+            partial_sources: z
+              .array(
+                stagedRange
+                  .extend({
+                    name: z
+                      .string()
+                      .describe('Original route table name at the time of the SQL query.'),
+                  })
+                  .describe('A route table that held only part of its upstream result.'),
+              )
+              .optional()
+              .describe(
+                'Partial route inputs inherited by register_as, including through earlier saved queries.',
+              ),
+            coverage_unknown: z
+              .boolean()
+              .optional()
+              .describe('True when source coverage could not be established for every input.'),
             truncated: z
               .boolean()
               .describe(
@@ -127,6 +155,9 @@ export const dataframeDescribeTool = tool('eia_dataframe_describe', {
         created_at: meta.createdAt,
         expires_at: meta.expiresAt,
         row_count: meta.rowCount,
+        ...(meta.range && { staged_range: meta.range }),
+        ...(meta.partialSources && { partial_sources: meta.partialSources }),
+        ...(meta.coverageUnknown && { coverage_unknown: true }),
         truncated: meta.truncated,
         ...(meta.maxRows !== undefined && { max_rows: meta.maxRows }),
         column_schema: meta.columnSchema.map((c) => ({
@@ -165,6 +196,11 @@ export const dataframeDescribeTool = tool('eia_dataframe_describe', {
       lines.push(`### ${df.name}`);
       lines.push(`- Source: ${df.source_tool}`);
       lines.push(`- Rows: ${df.row_count}${truncated}`);
+      if (df.staged_range) lines.push(`- Staged ${describeRange(df.staged_range)}`);
+      for (const source of df.partial_sources ?? []) {
+        lines.push(`- Partial source: ${source.name}, ${describeRange(source)}`);
+      }
+      if (df.coverage_unknown) lines.push('- Source coverage is unknown for one or more inputs.');
       lines.push(
         `- Created: ${df.created_at}${df.expires_at ? ` — Expires: ${df.expires_at}` : ''}`,
       );

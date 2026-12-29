@@ -32,9 +32,11 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig, MAX_FACET_VALUES } from '@/config/server-config.js';
+import { apiKeyRejected } from '@/services/eia/api-key-rejected.js';
 import { balancingAuthorityAcronyms } from '@/services/eia/balancing-authorities.js';
 import { getEiaApiService, partialFacetLists } from '@/services/eia/eia-service.js';
 import { foldSearchText } from '@/services/eia/fold-search-text.js';
+import type { Facet } from '@/services/eia/types.js';
 import { clampCount, countSchema, modeDescription } from '../count-limit.js';
 
 /**
@@ -90,6 +92,11 @@ const matchesQuery = (
     (v.alias !== undefined && foldSearchText(v.alias).includes(needle)) ||
     acronyms?.get(v.id)?.some((a) => foldSearchText(a).includes(needle)) === true);
 
+/** Keep the separator on ambiguous IDs, even if both fields coincide. */
+function standaloneId({ id, name }: { id: string; name: string }): boolean {
+  return id === name && id.trim() !== '' && !id.includes('=');
+}
+
 /** An epoch-ms instant as ISO 8601 UTC to the second — `2026-10-28T09:00:00Z`. */
 const utc = (ms: number): string => `${new Date(ms).toISOString().slice(0, 19)}Z`;
 
@@ -111,7 +118,7 @@ export const describeRouteTool = tool('eia_describe_route', {
       .string()
       .optional()
       .describe(
-        'Restrict the response to one facet by ID (e.g. "stateid"). Use with values_offset to page a facet whose values were truncated, or with values_query to find a value in it. Omit or pass "" to get every facet.',
+        'Restrict the response to one facet by ID (e.g. "stateid"). Use with values_offset to page a facet whose values were truncated, or with values_query to find a value in it. If the search misses, the notice points to matches in other available lists. Omit or pass "" to get every facet.',
       ),
     values_limit: countSchema('values_limit', 1, MAX_FACET_VALUES)
       .optional()
@@ -273,11 +280,12 @@ export const describeRouteTool = tool('eia_describe_route', {
       .string()
       .optional()
       .describe(
-        'Default-frequency date-range context, composed with the row field carrying the unit of each data column the route metadata gives no unit, the facet value lists EIA publishes partial, and guidance for a clamped values_limit, exhausted facet windows, a values_query no value matched, unavailable facet values, or cached values served because their refresh failed.',
+        'Default-frequency date-range context, composed with the row field carrying the unit of each data column the route metadata gives no unit, the facet value lists EIA publishes partial, and guidance for a clamped values_limit, exhausted facet windows, values_query misses and matches in other facets, unavailable facet values, or cached values served because their refresh failed.',
       ),
   },
 
   errors: [
+    apiKeyRejected,
     {
       reason: 'upstream_invalid_response',
       thrownBy: 'service',
@@ -402,12 +410,14 @@ export const describeRouteTool = tool('eia_describe_route', {
     const query = input.values_query || undefined;
     const needle = query === undefined ? undefined : foldSearchText(query);
 
-    const windows = facets.map((f) => {
-      // The match runs over the full cached list, never over a window, so
-      // values_matched is exact and the offset pages the matches themselves.
+    // Both the displayed counts and the hints below use all matches before paging.
+    const matchingValues = (f: Facet) => {
+      if (needle === undefined) return f.values;
       const acronyms = balancingAuthorityAcronyms(meta.route, f.id);
-      const pool =
-        needle === undefined ? f.values : f.values.filter((v) => matchesQuery(v, needle, acronyms));
+      return f.values.filter((v) => matchesQuery(v, needle, acronyms));
+    };
+    const windows = facets.map((f) => {
+      const pool = matchingValues(f);
       const window = pool.slice(offset, offset + limit.applied);
       return {
         id: f.id,
@@ -503,8 +513,30 @@ export const describeRouteTool = tool('eia_describe_route', {
     const missed = windows.filter((f) => f.values_matched === 0);
     if (missed.length > 0) {
       notices.push(
-        `No value of ${missed.map((f) => f.id).join(', ')} has an id, name, or alias containing values_query ${JSON.stringify(query)} (case-insensitive). Try a shorter or differently spelled substring, or omit values_query to page every value.`,
+        `No value of ${missed.map((f) => f.id).join(', ')} has an id, name, or alias containing values_query ${JSON.stringify(query)} (case-insensitive).`,
       );
+      const hits: string[] = [];
+      if (input.facet && meta.facets.length > 1) {
+        for (const sibling of meta.facets) {
+          if (sibling.id === input.facet || unavailable.has(sibling.id)) continue;
+          const count = matchingValues(sibling).length;
+          if (!count) continue;
+          const stale = meta.stale?.facets.find((f) => f.id === sibling.id);
+          const qualifiers = [String(count)];
+          if (stale) qualifiers.push(`cached at ${utc(stale.fetchedAt)}`);
+          if (partial?.facets.some((f) => f.id === sibling.id)) qualifiers.push('partial list');
+          hits.push(`${sibling.id} (${qualifiers.join(', ')})`);
+        }
+        if (hits.length) notices.push(`Matching values in other facets: ${hits.join(', ')}.`);
+        notices.push(
+          'Repeat with the same values_query without facet and with values_offset 0 to search the other facets.',
+        );
+      }
+      if (!hits.length && !unavailable.size && missed.length === windows.length) {
+        notices.push(
+          'Try a shorter or differently spelled substring, or omit values_query to page every value.',
+        );
+      }
     }
     /**
      * A list EIA did not return is not an empty facet, so it is named rather
@@ -587,7 +619,7 @@ export const describeRouteTool = tool('eia_describe_route', {
     if (result.data_columns.length) {
       lines.push('### Data columns');
       for (const col of result.data_columns) {
-        lines.push(`- **${col.id}** (${col.alias}) — ${col.units}`);
+        lines.push(`- **${col.id}** (${col.alias})${col.units ? ` — ${col.units}` : ''}`);
       }
       lines.push('');
     }
@@ -616,6 +648,9 @@ export const describeRouteTool = tool('eia_describe_route', {
       lines.push(`**Page size per facet:** ${result.values_limit}\n`);
     if (result.facets.length) {
       lines.push('### Facets (filter dimensions)');
+      if (result.facets.some((f) => f.values.some(standaloneId))) {
+        lines.push('A standalone ID doubles as the value’s name.');
+      }
       for (const facet of result.facets) {
         // Both surfaces render the same window, so the next call named here is
         // the one the structured fields describe. With a query, the window and
@@ -642,7 +677,7 @@ export const describeRouteTool = tool('eia_describe_route', {
         const valueList = facet.values.length
           ? ` — ${facet.values
               .map((v) => {
-                const pair = `${showBlank(v.id)}=${showBlank(v.name)}`;
+                const pair = standaloneId(v) ? v.id : `${showBlank(v.id)}=${showBlank(v.name)}`;
                 return v.alias && !restatesPair(v.alias, v.id, v.name)
                   ? `${pair} (${v.alias})`
                   : pair;

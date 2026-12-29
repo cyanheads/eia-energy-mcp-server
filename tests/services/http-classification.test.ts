@@ -68,6 +68,107 @@ describe('EIA HTTP classification', () => {
     },
   );
 
+  it.each([
+    [browseRoutesTool, {}],
+    [searchRoutesTool, { query: 'coal' }],
+    [describeRouteTool, { route: 'steo' }],
+    [queryRouteTool, { route: 'steo', columns: ['value'] }],
+  ] as const)('distinguishes a rejected key from a generic refusal on %s', async (tool, input) => {
+    _resetRouteCache();
+    const fetchMock = vi.fn(async () =>
+      Response.json(
+        {
+          error: {
+            code: 'API_KEY_INVALID',
+            message:
+              'Invalid key private-api-key at https://api.eia.gov/v2/?api_key=private-api-key',
+          },
+        },
+        { status: 403 },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const pending = runToolContract(tool, input);
+    await vi.runAllTimersAsync();
+    const result = await pending;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.Forbidden,
+        data: {
+          reason: 'api_key_rejected',
+          retryable: false,
+          recovery: { hint: expect.stringContaining('EIA_API_KEY') },
+        },
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain('https://www.eia.gov/opendata/');
+    expect(JSON.stringify(result.content)).toContain('operator');
+    expect(JSON.stringify(result)).not.toContain('private-api-key');
+  });
+
+  it.each([
+    { error: 'Invalid parameter private-api-key' },
+    {
+      error: {
+        code: 'INVALID_PARAMETER',
+        message: 'Invalid parameter https://user:pw@example.org/?api_key=private-api-key',
+      },
+    },
+  ])('retains the safe explanation of a non-key refusal', async (body) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json(body, { status: 403 })),
+    );
+    const result = await runToolContract(queryRouteTool, { route: 'steo', columns: ['value'] });
+    expect(result.structuredContent).toMatchObject({
+      error: { message: expect.stringContaining('Invalid parameter') },
+    });
+    expect(JSON.stringify(result)).not.toMatch(/api_key_rejected|private-api-key|user:pw/);
+  });
+
+  it('keeps a rejected key definitive when only the requested facet failed', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          response: {
+            id: 'steo',
+            name: 'STEO',
+            data: { value: [] },
+            facets: [{ id: 'seriesId', description: 'Series' }],
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          { error: { code: 'API_KEY_DISABLED', message: 'Contact the key owner.' } },
+          { status: 403 },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await runToolContract(describeRouteTool, { route: 'steo', facet: 'seriesId' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'api_key_rejected', retryable: false } },
+    });
+    expect(JSON.stringify(result.content)).toContain('Contact the key owner.');
+  });
+
+  it('keeps indexed text fallback and tells the operator about the rejected lookup key', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({ code: 'API_KEY_DISABLED', error: 'Key disabled' }, { status: 403 }),
+      ),
+    );
+    const result = await runToolContract(searchRoutesTool, { query: 'PET.RWTC.W' });
+    expect(result.structuredContent).toMatchObject({
+      notice: expect.stringMatching(/api_key_rejected.*EIA_API_KEY/),
+    });
+    expect(JSON.stringify(result.content)).toContain('text-search');
+  });
+
   const HTML_503 =
     '<!DOCTYPE html>\n<html><head><title>503 Service Unavailable</title></head><body>down</body></html>';
 

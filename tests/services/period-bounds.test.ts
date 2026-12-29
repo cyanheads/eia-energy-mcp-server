@@ -70,6 +70,8 @@ describe('invertedRange', () => {
     ['annual', '2023-06', '2023-05'],
     ['daily', '2024-02-01', '2024-02'],
     ['weekly', '2024-02-07', '2024-02-12'],
+    ['four-week-average', '2025-01-03', '2025-01-03'],
+    ['four-week-average', '2025-02', '2025-Q2'],
     ['hourly', '2024-02-01T05', '2024-02-01'],
     ['hourly', '2024-02-01T05', '2024-02'],
     ['hourly', '2024-02-01T02-06', '2024-02-01T04-06'],
@@ -113,6 +115,14 @@ describe('invertedRange', () => {
       'selects 2024-02-04',
       'which selects 2024-02-01',
       'pass end "2024-02-29"',
+    ],
+    [
+      'four-week-average',
+      '2025-01-03',
+      '2025',
+      'selects 2025-01-03',
+      'which selects 2025-01-01',
+      'pass end "2025-12-31"',
     ],
     [
       'hourly',

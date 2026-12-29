@@ -5,7 +5,7 @@
  * as strings. At `hourly` a bound without an hour — or with a UTC offset — is
  * read as its first day, which as an end covers the whole day; at
  * `local-hourly` every bound carries an offset and two bounds compare as
- * instants. `weekly` periods are dates, compared as days. A bound naming a
+ * instants. Weekly and four-week-average periods compare as dates. A bound naming a
  * month, day, or hour that does not exist is never read as written: EIA rolls
  * it into another day or answers HTTP 500, and `impossiblePeriod` names the
  * ones EIA would not answer with the period the bound names. The one rollover
@@ -272,6 +272,7 @@ function selectedPeriod(
     case 'monthly':
       return { key: year * 12 + month - 1, label: `${year}-${pad(month)}` };
     case 'weekly':
+    case 'four-week-average':
     case 'daily':
       return dayPeriod(year, month, day);
     case 'hourly': {
@@ -331,7 +332,7 @@ function spanEnd(end: PeriodBound, frequency: string): string | undefined {
  * range is ordered, when either bound is not one of the accepted period
  * shapes, when only one bound carries a UTC offset, or when the frequency is
  * not one whose bound reading has been measured against EIA (annual,
- * quarterly, monthly, weekly, daily, hourly, local-hourly).
+ * quarterly, monthly, weekly, four-week-average, daily, hourly, local-hourly).
  */
 export function invertedRange(start: string, end: string, frequency: string): string | undefined {
   const startBound = parseBound(start);

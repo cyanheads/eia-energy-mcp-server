@@ -180,6 +180,7 @@ describe('dataframeQueryTool — additional coverage', () => {
   describe('error contract coverage (#34)', () => {
     it.each([
       ['missing_table', JsonRpcErrorCode.NotFound],
+      ['query_out_of_memory', JsonRpcErrorCode.DatabaseError],
       ['non_select_statement', JsonRpcErrorCode.ValidationError],
       ['invalid_sql', JsonRpcErrorCode.ValidationError],
       ['register_as_clash', JsonRpcErrorCode.ValidationError],

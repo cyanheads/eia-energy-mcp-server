@@ -100,7 +100,7 @@ interface CacheState {
   nodeMap: Map<string, RawRouteNode>;
   /**
    * Rankings `searchRoutes` computed against the current indexes, keyed by
-   * mode, limit, and query, least recently used first; emptied by every
+   * mode and query, least recently used first; emptied by every
    * `reindex`. Each packs its results as `[refIndex, score, …]`.
    */
   resultMemo: Map<string, Float64Array>;
@@ -666,6 +666,73 @@ function carriesTerm(entry: SearchIndexEntry, term: string): boolean {
   );
 }
 
+/** Outlook membership supplies these terms even when a series names only its measure. */
+const OUTLOOK_TERMS = new Set([
+  'forecast',
+  'forecasts',
+  'forecasted',
+  'projection',
+  'projections',
+  'projected',
+  'outlook',
+  'outlooks',
+]);
+
+function isOutlook(route: string): boolean {
+  return /^(?:steo|aeo|ieo)(?:\/|$)/.test(route);
+}
+
+/** Unit abbreviations can be substrings of unrelated series keys. They identify
+ * a dimension, not a fuel. STEO usually calls electric generation "generation". */
+function outlookTerms(terms: string[]): string[] {
+  const generation = terms.includes('generation');
+  return terms
+    .filter((term) => !generation || !['kwh', 'mwh', 'gwh', 'twh'].includes(term))
+    .filter((term) => term !== 'generation' || !terms.includes('capacity'))
+    .map((term) => {
+      if (term === 'prices') return 'price';
+      if (generation && ['shares', 'percent', 'percentage'].includes(term)) return 'share';
+      return term;
+    });
+}
+
+/**
+ * An outlook alias can supply forecast context, never the measure or subject.
+ * Apply the check after both scoring passes: phrase hits can also match
+ * "projection" against production and "prices" against processing.
+ */
+function supportsOutlook(entry: SearchIndexEntry, terms: string[]): boolean {
+  const name = foldSearchText(entry.name);
+  if (!isOutlook(entry.route)) {
+    // RTO titles also list historical generation alongside demand forecasts.
+    return (
+      terms.includes('demand') &&
+      name.includes('demand forecast') &&
+      terms.every(
+        (term) =>
+          OUTLOOK_TERMS.has(term) ||
+          ['day', 'ahead', 'electricity'].includes(term) ||
+          name.includes(term),
+      )
+    );
+  }
+  const words = new Set(name.split(/[^a-z0-9]+/));
+  if (terms.includes('price')) {
+    if (words.has('deflator') && !terms.includes('deflator')) return false;
+    if (name.includes('price index') && !terms.includes('index')) return false;
+  }
+  if (terms.includes('generation')) {
+    if (terms.includes('share') !== words.has('share')) return false;
+    if (words.has('capacity') || words.has('consumption')) return false;
+  }
+  return terms.every((term) => {
+    if (OUTLOOK_TERMS.has(term) || words.has(term) || words.has(`${term}s`)) return true;
+    if (term === 'price' && words.has('cost')) return true;
+    if (terms.includes('generation') && (term === 'electricity' || term === 'power')) return true;
+    return entry.terms?.some((alias) => foldSearchText(alias) === term);
+  });
+}
+
 /**
  * Score every entry that matched at least one query term, by term rather than
  * by phrase. Fuse matches a query as one approximate contiguous run, so a route
@@ -702,7 +769,11 @@ function carriesTerm(entry: SearchIndexEntry, term: string): boolean {
  *   corpus on one edit, which clears both admission rules without carrying the
  *   concept.
  */
-function tokenizedScores(index: Fuse<SearchIndexEntry>, terms: string[]): Map<number, number> {
+function tokenizedScores(
+  index: Fuse<SearchIndexEntry>,
+  terms: string[],
+  entries: SearchIndexEntry[],
+): Map<number, number> {
   const corpusSize = index.getIndex().size();
   /** Inherited matches add context. Only an entry's own words distinguish its facet value. */
   const candidates = new Set<number>();
@@ -719,6 +790,18 @@ function tokenizedScores(index: Fuse<SearchIndexEntry>, terms: string[]): Map<nu
         !result.matches?.some((m) => m.key === 'name' || m.key === 'terms');
       if (!inherited) candidates.add(result.refIndex);
       documents.add(inherited ? `route\u0000${entry.route}` : `entry\u0000${result.refIndex}`);
+    }
+    /**
+     * An outlook route supplies context, never the subject of a series.
+     * Adding these aliases to Fuse itself would change unrelated rankings,
+     * such as "production" matching a new "projection" alias.
+     */
+    if (OUTLOOK_TERMS.has(term)) {
+      for (const [ref, entry] of entries.entries()) {
+        if (!isOutlook(entry.route)) continue;
+        if (!hits.has(ref)) documents.add(`entry\u0000${ref}`);
+        hits.set(ref, 0);
+      }
     }
     return { hits, weight: Math.log((corpusSize + 1) / (documents.size + 1)) };
   });
@@ -818,7 +901,7 @@ export const MAX_SEARCHED_QUERY_LENGTH = 256;
  * phrase path answers "this entry reads like your query", the term path answers
  * "this entry covers your query's concepts", and a query only needs one to be
  * true. A single-term query has nothing to tokenize, so it takes the phrase path
- * alone unless it names an indexed series key, whose entries score 0.
+ * alone unless it names an indexed series key or an outlook alias.
  * A query that spells the end of a
  * route's path scores that route entry 0 (`routePathMatches`).
  *
@@ -826,7 +909,7 @@ export const MAX_SEARCHED_QUERY_LENGTH = 256;
  * against: `'phrase'` is the un-tokenized behavior on its own.
  *
  * Only the first `MAX_SEARCHED_QUERY_LENGTH` characters of the query are read,
- * by every pass. A ranking depends only on those, `limit`, `mode`, and the
+ * by every pass. A ranking depends only on those, `mode`, and the
  * index, so a repeat is answered from `resultMemo` until the index next
  * changes. Every call returns fresh result objects and entry copies: a caller
  * that edits what it received changes neither the index nor a later answer.
@@ -836,31 +919,46 @@ export function searchRoutes(
   limit: number,
   mode: 'combined' | 'phrase' = 'combined',
 ): Array<{ entry: SearchIndexEntry; score: number }> {
+  return searchPage(query, limit, 0, mode).results;
+}
+
+/** Count the full ranking but materialize only this page, including on a memo hit. */
+export function searchPage(
+  query: string,
+  limit: number,
+  offset: number,
+  mode: 'combined' | 'phrase' = 'combined',
+) {
   const cache = _cache;
-  if (!cache) return [];
+  const results: Array<{ entry: SearchIndexEntry; score: number }> = [];
+  if (!cache) return { results, totalMatches: 0 };
 
   const searched = foldSearchText(query.slice(0, MAX_SEARCHED_QUERY_LENGTH));
-  if (!searched) return [];
-  const key = `${mode}\u0000${limit}\u0000${searched}`;
+  if (!searched) return { results, totalMatches: 0 };
+  const key = `${mode}\u0000${searched}`;
   let ranking = cache.resultMemo.get(key);
   if (ranking) {
     // Re-inserting moves the key to the most recently used end.
     cache.resultMemo.delete(key);
     cache.resultMemo.set(key, ranking);
   } else {
-    ranking = rankQuery(cache, searched, limit, mode);
+    ranking = rankQuery(cache, searched, mode);
     rememberRanking(cache, key, ranking);
   }
 
-  const results: Array<{ entry: SearchIndexEntry; score: number }> = [];
-  for (let i = 0; i < ranking.length; i += 2) {
+  const end = Math.min(ranking.length, (offset + limit) * 2);
+  for (let i = offset * 2; i < end; i += 2) {
     const entry = cache.entries[ranking[i] as number] as SearchIndexEntry;
     results.push({
-      entry: { ...entry, ...(entry.filter_hint && { filter_hint: { ...entry.filter_hint } }) },
+      entry: {
+        ...entry,
+        ...(entry.filter_hint && { filter_hint: { ...entry.filter_hint } }),
+        ...(entry.terms && { terms: [...entry.terms] }),
+      },
       score: ranking[i + 1] as number,
     });
   }
-  return results;
+  return { results, totalMatches: ranking.length / 2 };
 }
 
 /**
@@ -905,13 +1003,8 @@ export function indexedSeriesKey(seriesId: string): string | undefined {
   return parts.length === 3 && key && _cache?.seriesRefs.has(key.toLowerCase()) ? key : undefined;
 }
 
-/** Score the query against the index and pack the best `limit` as `[refIndex, score, …]`. */
-function rankQuery(
-  cache: CacheState,
-  query: string,
-  limit: number,
-  mode: 'combined' | 'phrase',
-): Float64Array {
+/** Score and pack the complete ordering as `[refIndex, score, …]` for all page sizes. */
+function rankQuery(cache: CacheState, query: string, mode: 'combined' | 'phrase'): Float64Array {
   const scores = new Map<number, number>();
   cache.indexes ??= buildIndexes(cache.entries);
   const indexes = cache.indexes;
@@ -920,24 +1013,43 @@ function rankQuery(
   }
 
   if (mode === 'combined') {
-    const terms = tokenizeQuery(query);
-    if (terms.length > 1) {
-      for (const [ref, score] of tokenizedScores(indexes.terms, terms)) {
+    const tokens = tokenizeQuery(query);
+    const outlook = tokens.some((token) => OUTLOOK_TERMS.has(token));
+    const terms = outlook ? outlookTerms(tokens) : tokens;
+    if (OUTLOOK_TERMS.has(query)) {
+      // With no subject, point to the outlooks themselves, not every series under them.
+      for (const [ref, entry] of cache.entries.entries()) {
+        if (!entry.filter_hint && !entry.route.includes('/') && isOutlook(entry.route))
+          scores.set(ref, 0);
+      }
+    } else if (terms.length > 1) {
+      for (const [ref, score] of tokenizedScores(indexes.terms, terms, cache.entries)) {
         if (score < (scores.get(ref) ?? Number.POSITIVE_INFINITY)) scores.set(ref, score);
+      }
+      if (outlook) {
+        for (const [ref, score] of scores) {
+          if (!supportsOutlook(cache.entries[ref] as SearchIndexEntry, terms)) {
+            scores.set(ref, 1 - (1 - score) * UNMATCHED_TERM_QUALITY);
+          }
+        }
       }
     }
     for (const ref of routePathMatches(cache, query)) scores.set(ref, 0);
     for (const ref of cache.seriesRefs.get(query) ?? []) scores.set(ref, 0);
   }
 
-  const best = [...scores]
+  const ranked = [...scores]
     .map(([ref, score]) => {
       const entry = cache.entries[ref] as SearchIndexEntry;
       return { ref, entry, score, key: entryKey(entry) };
     })
-    .sort(compareRanked)
-    .slice(0, limit);
-  return Float64Array.from(best.flatMap(({ ref, score }) => [ref, score]));
+    .sort(compareRanked);
+  const packed = new Float64Array(ranked.length * 2);
+  for (const [i, { ref, score }] of ranked.entries()) {
+    packed[2 * i] = ref;
+    packed[2 * i + 1] = score;
+  }
+  return packed;
 }
 
 /**

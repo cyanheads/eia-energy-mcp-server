@@ -18,12 +18,13 @@ import {
   type MockContextLogger,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dataframeDescribeTool } from '@/mcp-server/tools/definitions/dataframe-describe.tool.js';
 import { dataframeDropTool } from '@/mcp-server/tools/definitions/dataframe-drop.tool.js';
 import { dataframeQueryTool } from '@/mcp-server/tools/definitions/dataframe-query.tool.js';
 import { queryRouteTool } from '@/mcp-server/tools/definitions/query-route.tool.js';
 import { _resetCanvasBridge, initCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
+import { closeSqlParser } from '@/services/canvas-bridge/sql-sources.js';
 import {
   _resetEiaApiService,
   getEiaApiService,
@@ -61,6 +62,8 @@ interface CanvasHarness {
  * to the idle case.
  */
 const DUCKDB_TIMEOUT = { timeout: 30_000 };
+
+afterAll(closeSqlParser);
 
 interface CanvasOptions {
   /**
@@ -269,7 +272,7 @@ it(
         sql: "SELECT SUM(value) AS total FROM (VALUES ('9.13'), ('8.45')) t(value)",
       });
       const hint =
-        "Correct the column or function the message names; list the staged columns with this server's dataframe-describe tool. A hyphen in a preview column name is an underscore in the staged table (price-units is price_units, respondent-name is respondent_name), and EIA values are VARCHAR: CAST(col AS DOUBLE) before arithmetic or aggregation.";
+        'Cast the value to the type the operation takes: TRY_CAST(column AS DOUBLE) for numbers in a text column, TRY_CAST(column AS DATE) for dates, CAST(x AS VARCHAR) for text. If the message names a function, also check how many arguments it takes. A hyphen in a preview column name is an underscore in the staged table (price-units is price_units, respondent-name is respondent_name), and EIA values are VARCHAR: CAST(col AS DOUBLE) before arithmetic or aggregation.';
 
       expect(result.isError).toBe(true);
       expect(result.structuredContent).toMatchObject({
@@ -292,9 +295,9 @@ it(
       const run = (input: Record<string, unknown>) =>
         dataframeQueryTool.handler(dataframeQueryTool.input.parse(input), ctx);
       const declared =
-        'If the name the message reports is a column alias, CTE, or register_as name of yours, rename it: a name spelled like a system catalog is refused wherever it appears.';
+        'Rename any column alias, CTE, or register_as name that matches a system catalog. Use eia_dataframe_describe to list staged tables.';
       // The gate's own hint leads a statement's refusal; a register_as name's has only the tool's.
-      const hint = `Query only the staged dataframe tables; use this server's dataframe-describe tool to list them. ${declared}`;
+      const hint = `Query only the staged dataframe tables, by the names the tools that staged them returned. ${declared}`;
       const refusal = (catalog: string, expected = hint) => ({
         code: JsonRpcErrorCode.ValidationError,
         data: { reason: 'system_catalog_access', catalog, recovery: { hint: expected } },
@@ -558,6 +561,200 @@ async function activeNames(ctx: SharedCtx) {
 describe('staging and drop failures against a real canvas (#60)', DUCKDB_TIMEOUT, () => {
   beforeEach(stubRetailSalesQuery);
   afterEach(restoreEiaService);
+
+  it('keeps a final suffix untruncated and the SQL limit independent of the source', () =>
+    withCanvas(async () => {
+      const ctx = sharedCtx();
+      vi.mocked(getEiaApiService().query).mockResolvedValueOnce({
+        route: STAGE_INPUT.route,
+        total: 4,
+        dateFormat: 'YYYY-MM',
+        frequency: 'monthly',
+        data: [retailRow(2), retailRow(3)],
+        warnings: [],
+      });
+      const { dataset } = await queryRouteTool.handler(
+        queryRouteTool.input.parse({ ...STAGE_INPUT, offset: 2 }),
+        ctx,
+      );
+      expect(await dataframeDescribeTool.handler({ name: dataset }, ctx)).toMatchObject({
+        dataframes: [{ row_count: 2, truncated: false, query_params: { offset: 2 } }],
+      });
+      expect(await countRows(ctx, String(dataset))).toBe(2);
+      expect(getEnrichment(ctx)).toMatchObject({ totalRows: 1, truncated: false });
+      await dataframeQueryTool.handler(
+        dataframeQueryTool.input.parse({ sql: `FROM ${dataset}`, row_limit: 1 }),
+        ctx,
+      );
+      expect(getEnrichment(ctx)).toMatchObject({ totalRows: 1, truncated: true });
+    }));
+
+  function coverageFixture(ctx: SharedCtx) {
+    async function slice(offset: number, capped: boolean) {
+      const rows = [retailRow(offset), retailRow(offset + 1)];
+      vi.mocked(getEiaApiService().query).mockResolvedValueOnce({
+        route: STAGE_INPUT.route,
+        total: 4,
+        dateFormat: 'YYYY-MM',
+        frequency: 'monthly',
+        data: rows.slice(0, 1),
+        warnings: [],
+        accumulated: {
+          rows,
+          capped,
+          cap: capped ? 2 : 25,
+          ...(offset === 1 && { timedOut: true }),
+        },
+      });
+      const result = await queryRouteTool.handler(
+        queryRouteTool.input.parse({ ...STAGE_INPUT, length: 1, offset }),
+        ctx,
+      );
+      if (!result.dataset) throw new Error('Expected a staged dataset');
+      return result.dataset;
+    }
+    const describeTable = (name: string) =>
+      runToolContract(
+        {
+          ...dataframeDescribeTool,
+          handler: (input) => dataframeDescribeTool.handler(input, ctx),
+        },
+        { name },
+      );
+    const query = (
+      sql: string,
+      args: { register_as?: string; preview?: number; row_limit?: number } = {},
+    ) =>
+      runToolContract(
+        {
+          ...dataframeQueryTool,
+          handler: (
+            input: Parameters<typeof dataframeQueryTool.handler>[0],
+            call: Parameters<typeof dataframeQueryTool.handler>[1],
+          ) => dataframeQueryTool.handler(input, { ...call, state: ctx.state }),
+        },
+        { sql, ...args },
+      );
+    return { slice, describeTable, query };
+  }
+
+  it('reports source coverage through SQL, joins and saved aggregates (#129)', () =>
+    withCanvas(async () => {
+      const ctx = sharedCtx();
+      const { slice, describeTable, query } = coverageFixture(ctx);
+      const complete = await stage(ctx);
+      const first = await slice(0, true);
+      const middle = await slice(1, false);
+      const last = await slice(2, false);
+      const prefix = { first_row: 1, last_row: 2, total: 4 };
+      const suffix = { first_row: 3, last_row: 4, total: 4 };
+      const description = await describeTable(first);
+      expect(description.structuredContent).toMatchObject({
+        dataframes: [{ staged_range: prefix, truncated: true, max_rows: 2 }],
+      });
+      expect(JSON.stringify(description.content)).toContain('rows 1–2 of 4');
+      expect((await describeTable(last)).structuredContent).toMatchObject({
+        dataframes: [{ staged_range: suffix, truncated: false }],
+      });
+      expect((await describeTable(complete)).structuredContent).toMatchObject({
+        dataframes: [{ staged_range: { first_row: 1, last_row: 40, total: 40 } }],
+      });
+      const sql = `WITH a AS (FROM main."${first.toLowerCase()}"), b AS (FROM a) SELECT SUM(price::DOUBLE) AS mw FROM (FROM b) AS c JOIN ${last} USING(stateid,price)`;
+      const saved = await query(sql, { register_as: 'Pair', preview: 0 });
+      expect(saved.structuredContent).toMatchObject({
+        rows: [],
+        totalRows: 1,
+        truncated: false,
+        notice: expect.stringContaining('preview'),
+      });
+      for (const surface of [saved.structuredContent, saved.content]) {
+        expect(JSON.stringify(surface)).toContain(`${first} holds rows 1–2 of 4`);
+        expect(JSON.stringify(surface)).toContain(`${last} holds rows 3–4 of 4`);
+        expect(JSON.stringify(surface)).not.toContain(middle);
+      }
+      await query(`SELECT p.mw FROM pair p CROSS JOIN ${first}`, { register_as: 'chain' });
+      for (const name of [first, last, 'Pair']) await dataframeDropTool.handler({ name }, ctx);
+      await stageAs(ctx, 'Pair', 1);
+      expect((await query('FROM Pair')).structuredContent).not.toHaveProperty('notice');
+      const chained = await describeTable('chain');
+      expect(chained.structuredContent).toMatchObject({
+        dataframes: [
+          {
+            truncated: false,
+            partial_sources: expect.arrayContaining([
+              { name: first, ...prefix },
+              { name: last, ...suffix },
+            ]),
+          },
+        ],
+      });
+      expect(JSON.stringify(chained.content)).toContain('rows 3–4 of 4');
+      const afterDrop = await query('FROM chain');
+      for (const surface of [afterDrop.structuredContent, afterDrop.content]) {
+        expect(JSON.stringify(surface).split(first)).toHaveLength(2);
+        expect(JSON.stringify(surface).split(last)).toHaveLength(2);
+      }
+    }));
+
+  it('combines notices for early stops, empty SQL, limited results and missing coverage', () =>
+    withCanvas(async () => {
+      const ctx = sharedCtx();
+      const { slice, describeTable, query } = coverageFixture(ctx);
+      const middle = await slice(1, false);
+      const empty = await query(`FROM ${middle} WHERE FALSE`);
+      expect(empty.structuredContent).toMatchObject({
+        rows: [],
+        truncated: false,
+        notice: expect.stringContaining(`${middle} holds rows 2–3 of 4`),
+      });
+      const limited = await query(`FROM ${middle}`, { row_limit: 1 });
+      expect(limited.structuredContent).toMatchObject({
+        truncated: true,
+        notice: expect.stringContaining('row_limit'),
+      });
+      expect(JSON.stringify(limited.content)).toContain(`${middle} holds rows 2–3 of 4`);
+      await ctx.state.delete(`eia-df-meta/${middle}`);
+      const unknown = await query(`FROM ${middle} LIMIT 1`, { register_as: 'untracked_input' });
+      expect(unknown.structuredContent).toMatchObject({
+        notice: expect.stringContaining('unknown'),
+      });
+      expect(JSON.stringify(unknown.content)).toContain('unknown');
+      const uncertain = await describeTable('untracked_input');
+      expect(uncertain.structuredContent).toMatchObject({
+        dataframes: [{ coverage_unknown: true }],
+      });
+      expect(JSON.stringify(uncertain.content)).toContain('unknown');
+    }));
+
+  it('resolves CTE scope, table macros and query literals without matching SQL text', () =>
+    withCanvas(async () => {
+      const ctx = sharedCtx();
+      const { slice, query } = coverageFixture(ctx);
+      const complete = await stage(ctx);
+      const first = await slice(0, true);
+      await query(`SELECT price::DOUBLE AS mw FROM ${first}`, { register_as: 'Pair' });
+      for (const statement of [
+        `WITH unused AS (FROM ${first}) SELECT '${first}' AS Pair FROM ${complete} AS ${first} LIMIT 1 /* ${first} */`,
+        `WITH ${first} AS (SELECT 1 AS x) FROM ${first}`,
+        `WITH Pair AS (SELECT 1 AS mw) FROM histogram_values(Pair, mw)`,
+        `SELECT 1`,
+      ]) {
+        const clean = await query(statement);
+        expect(clean.isError).not.toBe(true);
+        expect(clean.structuredContent).not.toHaveProperty('notice');
+      }
+      for (const statement of [
+        "FROM histogram('Pair', mw)",
+        'FROM histogram_values(main.Pair, mw)',
+        "FROM query('FROM Pair')",
+        'WITH Pair AS (FROM Pair) FROM Pair',
+        `WITH RECURSIVE q(i) AS (SELECT 1 FROM Pair UNION ALL SELECT i+1 FROM q WHERE i<2) FROM q`,
+      ]) {
+        expect((await query(statement)).structuredContent).toMatchObject({
+          notice: expect.stringContaining(`${first} holds rows 1–2 of 4`),
+        });
+      }
+    }));
 
   it('stages every accumulated row under a df_<id> handle', () =>
     withCanvas(async () => {
@@ -1109,7 +1306,7 @@ describe('page size against a real canvas (#96)', DUCKDB_TIMEOUT, () => {
       expect(sc).toMatchObject({ truncated: false, totalRows: 1500, returnedRows: 1000 });
       expect(sc.rows.map((r) => Number(r.i))).toEqual(Array.from({ length: 1000 }, (_, n) => n));
       expect(sc.notice).toBe(
-        'Showing 1,000 of 1,500 rows — preview capped the inline slice (it defaults to 25). The whole result is staged as wide_rows: page it with SELECT * FROM wide_rows LIMIT 1000 OFFSET 1000, raising OFFSET by 1000 for each further page (no ORDER BY: the table keeps the order the preview showed, and a sort reorders it).',
+        'Showing 1,000 of 1,500 rows — preview capped the inline slice at 1,000. The whole result is staged as wide_rows: page it with SELECT * FROM wide_rows LIMIT 1000 OFFSET 1000, raising OFFSET by 1000 for each further page (no ORDER BY: the table keeps the order the preview showed, and a sort reorders it).',
       );
 
       // The notice's paging SQL, run verbatim on one tenant's canvas, picks up

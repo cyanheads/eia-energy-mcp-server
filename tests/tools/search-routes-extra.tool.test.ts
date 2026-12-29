@@ -74,6 +74,18 @@ describe('searchRoutesTool — additional coverage', () => {
     it.each([1, 30, 31, 100, 101, 500])('accepts limit %i', (limit) => {
       expect(searchRoutesTool.input.parse({ query: 'energy', limit }).limit).toBe(limit);
     });
+
+    it.each([-1, 0.5, Number.MAX_SAFE_INTEGER + 1])(
+      'rejects offset %s before searching',
+      async (offset) => {
+        const result = await runToolContract(searchRoutesTool, { query: 'energy', offset });
+        expect(result.structuredContent).toMatchObject({
+          error: { code: -32602, data: { reason: 'invalid_arguments' } },
+        });
+        expect(JSON.stringify(result.content)).toContain('offset');
+        expect(mockSearch).not.toHaveBeenCalled();
+      },
+    );
   });
 
   it.each([0, 1])('discloses a clamped limit on %i matches', async (count) => {
@@ -81,7 +93,7 @@ describe('searchRoutesTool — additional coverage', () => {
       results: count
         ? [{ entry: { route: 'steo', name: 'STEO', description: '', isLeaf: true }, score: 0 }]
         : [],
-      hasMore: false,
+      totalMatches: count,
       status: settled(1),
     });
     const result = await runToolContract(searchRoutesTool, { query: 'energy', limit: 500 });
@@ -114,6 +126,7 @@ describe('searchRoutesTool — additional coverage', () => {
           score: 0.05,
         },
       ],
+      totalMatches: 1,
       status: settled(1500),
     });
 
@@ -140,6 +153,7 @@ describe('searchRoutesTool — additional coverage', () => {
           score: 0.76,
         },
       ],
+      totalMatches: 1,
       status: settled(2103),
     });
 
@@ -169,6 +183,7 @@ describe('searchRoutesTool — additional coverage', () => {
           score: 0.1,
         },
       ],
+      totalMatches: 1,
       status: settled(150),
     });
 
@@ -219,7 +234,7 @@ describe('searchRoutesTool — additional coverage', () => {
           score: 0.4,
         },
       ],
-      hasMore: false,
+      totalMatches: 3,
       status: settled(6443),
     });
 
@@ -248,7 +263,7 @@ describe('searchRoutesTool — additional coverage', () => {
     it('renders scores losslessly on either side of the weak-match threshold', async () => {
       const scores = [0.3594575115328188, 0.72, 0.7200000000000001];
       const results = ranked(3).map(({ entry }, index) => ({ entry, score: scores[index] }));
-      mockSearch.mockResolvedValue({ results, hasMore: false, status: settled(3) });
+      mockSearch.mockResolvedValue({ results, totalMatches: 3, status: settled(3) });
       const result = await runToolContract(searchRoutesTool, { query: 'coal shipments' });
       expect(result.structuredContent).toMatchObject({
         results: scores.map((score) => ({ score })),
@@ -261,6 +276,8 @@ describe('searchRoutesTool — additional coverage', () => {
 
     it('renders filter_hint as eia_query_route call template', () => {
       const result = {
+        offset: 0,
+        total_matches: 1,
         results: [
           {
             route: 'steo',
@@ -280,6 +297,8 @@ describe('searchRoutesTool — additional coverage', () => {
 
     it('renders weak-match warning above the weak-match threshold', () => {
       const result = {
+        offset: 0,
+        total_matches: 1,
         results: [
           {
             route: 'coal/shipments',
@@ -297,6 +316,8 @@ describe('searchRoutesTool — additional coverage', () => {
 
     it('does not render weak-match warning at or below the weak-match threshold', () => {
       const result = {
+        offset: 0,
+        total_matches: 1,
         results: [
           {
             route: 'electricity/retail-sales',
@@ -314,6 +335,8 @@ describe('searchRoutesTool — additional coverage', () => {
 
     it('renders [cat] tag for non-leaf results', () => {
       const result = {
+        offset: 0,
+        total_matches: 1,
         results: [
           {
             route: 'electricity',
@@ -354,7 +377,7 @@ describe('searchRoutesTool — additional coverage', () => {
       };
       return {
         results: [{ entry: full, score: 0 }],
-        hasMore: false,
+        totalMatches: 1,
         seriesId: { outcome: 'resolved', seriesId, entry: full },
         status: settled(0),
       };
@@ -438,6 +461,8 @@ describe('searchRoutesTool — additional coverage', () => {
     it('renders frequency and columns on a result without a filter_hint', () => {
       const text = (
         searchRoutesTool.format!({
+          offset: 0,
+          total_matches: 1,
           results: [
             {
               route: 'total-energy',
@@ -459,7 +484,7 @@ describe('searchRoutesTool — additional coverage', () => {
     it('falls back to the text search with a not-recognized notice on a 404', async () => {
       mockSearch.mockResolvedValue({
         results: ranked(2),
-        hasMore: false,
+        totalMatches: 2,
         seriesId: { outcome: 'unrecognized', seriesId: 'U.S.A' },
         status: settled(5459),
       });
@@ -499,7 +524,7 @@ describe('searchRoutesTool — additional coverage', () => {
       async ({ reason, retryable, notice }) => {
         mockSearch.mockResolvedValue({
           results: ranked(1),
-          hasMore: false,
+          totalMatches: 1,
           seriesId: {
             outcome: 'failed',
             seriesId: 'PET.RWTC.W',
@@ -519,7 +544,7 @@ describe('searchRoutesTool — additional coverage', () => {
     it('combines the ID notice with the clamped-limit and no-match notices', async () => {
       mockSearch.mockResolvedValue({
         results: [],
-        hasMore: false,
+        totalMatches: 0,
         seriesId: { outcome: 'unrecognized', seriesId: 'PET.ZZZZZZ.W' },
         status: settled(5459),
       });
@@ -549,7 +574,7 @@ describe('searchRoutesTool — additional coverage', () => {
     });
 
     it('adds no ID notice, frequency, or columns to an ordinary search', async () => {
-      mockSearch.mockResolvedValue({ results: ranked(1), hasMore: false, status: settled(5459) });
+      mockSearch.mockResolvedValue({ results: ranked(1), totalMatches: 1, status: settled(5459) });
 
       const result = await runToolContract(searchRoutesTool, { query: 'Henry Hub' });
 
@@ -568,7 +593,7 @@ describe('searchRoutesTool — additional coverage', () => {
     const NOTICE = 'Only the first 256 characters of the query were searched.';
 
     it('searches and echoes the first 256 characters and says so on both surfaces', async () => {
-      mockSearch.mockResolvedValue({ results: ranked(1), hasMore: false, status: settled(5459) });
+      mockSearch.mockResolvedValue({ results: ranked(1), totalMatches: 1, status: settled(5459) });
       const query = `${'coal generation '.repeat(16)}wind`;
       const head = query.slice(0, 256);
 
@@ -586,7 +611,7 @@ describe('searchRoutesTool — additional coverage', () => {
     });
 
     it('quotes the searched text in the no-match notice', async () => {
-      mockSearch.mockResolvedValue({ results: [], hasMore: false, status: settled(5459) });
+      mockSearch.mockResolvedValue({ results: [], totalMatches: 0, status: settled(5459) });
       const head = 'x'.repeat(256);
 
       const result = await runToolContract(searchRoutesTool, { query: `${head}tail` });
@@ -597,7 +622,7 @@ describe('searchRoutesTool — additional coverage', () => {
     });
 
     it('adds no notice to a query of exactly 256 characters', async () => {
-      mockSearch.mockResolvedValue({ results: ranked(1), hasMore: false, status: settled(5459) });
+      mockSearch.mockResolvedValue({ results: ranked(1), totalMatches: 1, status: settled(5459) });
       const query = `${'coal generation '.repeat(16).slice(0, 255)}x`;
       expect(query).toHaveLength(256);
 
@@ -614,7 +639,7 @@ describe('searchRoutesTool — additional coverage', () => {
   // ------------------------------------------------------------------
 
   it('handles unicode query without crashing', async () => {
-    mockSearch.mockResolvedValue({ results: [], status: settled(100) });
+    mockSearch.mockResolvedValue({ results: [], totalMatches: 0, status: settled(100) });
 
     const ctx = createMockContext({ errors: searchRoutesTool.errors });
     const input = searchRoutesTool.input.parse({ query: 'électricité données' });

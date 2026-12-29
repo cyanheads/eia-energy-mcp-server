@@ -285,7 +285,7 @@ describe('dataframeQueryTool — page size (#96)', () => {
 
   const textIds = (text: string) => [...text.matchAll(/^\| (r\d{5}) \|/gm)].map((m) => m[1]);
 
-  it('keeps the #40 row_limit and preview notices word for word where one bound binds', async () => {
+  it('names an explicit preview instead of its default where one bound binds', async () => {
     answer([row(0), row(1)], { rowCount: 2, truncated: true });
     expect((await call({ row_limit: 2 })).sc.notice).toBe(
       'Showing 2 rows — more rows matched than the row_limit cap of 2 and the remainder was dropped uncounted, so totalRows is that cap and not a total. Raise row_limit, or re-run with register_as to stage the whole result as a new dataframe, which reports an exact row count.',
@@ -293,12 +293,12 @@ describe('dataframeQueryTool — page size (#96)', () => {
 
     answer([row(0)], { rowCount: 5000 });
     expect((await call({ row_limit: 10_000, preview: 1 })).sc.notice).toBe(
-      'Showing 1 of 5,000 rows — preview capped the inline slice (it defaults to 25); raise it to see more.',
+      'Showing 1 of 5,000 rows — preview capped the inline slice at 1; raise it to see more.',
     );
 
     answer([row(0)], { rowCount: 5000 }, meta('df_OUT', 5000));
     expect((await call({ register_as: 'df_OUT', preview: 1 })).sc.notice).toBe(
-      'Showing 1 of 5,000 rows — preview capped the inline slice (it defaults to 25); raise it to see more, or query df_OUT directly.',
+      'Showing 1 of 5,000 rows — preview capped the inline slice at 1; raise it to see more, or query df_OUT directly.',
     );
   });
 
@@ -320,7 +320,7 @@ describe('dataframeQueryTool — page size (#96)', () => {
 
     answer([row(0), row(1)], { rowCount: 20_000 }, meta('df_OUT', 20_000));
     expect((await call({ register_as: 'df_OUT', preview: 20_000 })).sc.notice).toBe(
-      'Requested preview 20000 was clamped to 1000. Showing 2 of 20,000 rows — preview capped the inline slice (it defaults to 25). The whole result is staged as df_OUT: page it with SELECT * FROM df_OUT LIMIT 2 OFFSET 2, raising OFFSET by 2 for each further page (no ORDER BY: the table keeps the order the preview showed, and a sort reorders it).',
+      'Requested preview 20000 was clamped to 1000. Showing 2 of 20,000 rows — preview capped the inline slice at 1,000. The whole result is staged as df_OUT: page it with SELECT * FROM df_OUT LIMIT 2 OFFSET 2, raising OFFSET by 2 for each further page (no ORDER BY: the table keeps the order the preview showed, and a sort reorders it).',
     );
   });
 
@@ -426,7 +426,7 @@ describe('dataframeQueryTool — page size (#96)', () => {
     expect(sc.rows).toEqual(rows);
     expect(textIds(text)).toEqual(rows.map((r) => r.id));
     expect(sc.notice).toBe(
-      'Showing 10,000 of 20,000 rows — preview capped the inline slice (it defaults to 25). The whole result is staged as df_BIG: page it with SELECT * FROM df_BIG LIMIT 10000 OFFSET 10000, raising OFFSET by 10000 for each further page (no ORDER BY: the table keeps the order the preview showed, and a sort reorders it).',
+      'Showing 10,000 of 20,000 rows — preview capped the inline slice at 10,000. The whole result is staged as df_BIG: page it with SELECT * FROM df_BIG LIMIT 10000 OFFSET 10000, raising OFFSET by 10000 for each further page (no ORDER BY: the table keeps the order the preview showed, and a sort reorders it).',
     );
   });
 

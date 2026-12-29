@@ -6,7 +6,7 @@
 
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { dataframeQueryTool } from '@/mcp-server/tools/definitions/dataframe-query.tool.js';
 import {
   CanvasBridge,
@@ -14,6 +14,15 @@ import {
   deriveAllNullableSchema,
   sanitizeColumnName,
 } from '@/services/canvas-bridge/canvas-bridge.js';
+import { closeSqlParser, sqlSources } from '@/services/canvas-bridge/sql-sources.js';
+
+// The first SQL call loads DuckDB's native binding, shared by the suite.
+beforeAll(async () => {
+  expect(await sqlSources('FROM sample_table', new AbortController().signal)).toEqual(
+    new Set(['sample_table']),
+  );
+});
+afterAll(closeSqlParser);
 
 // ---------------------------------------------------------------------------
 // deriveAllNullableSchema — pure logic
@@ -455,6 +464,82 @@ describe('CanvasBridge', () => {
   });
 
   describe('query', () => {
+    it('marks a replaced input unknown without blocking the replacement', async () => {
+      const { mockCanvas, mockInstance } = makeMockCanvas();
+      const bridge = new CanvasBridge(mockCanvas as never);
+      const ctx = createMockContext();
+      const started = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      mockInstance.query.mockImplementationOnce(async () => {
+        started.resolve();
+        await finish.promise;
+        return { columns: ['x'], rows: [{ x: 1 }], rowCount: 1 };
+      });
+      const reading = bridge.query(ctx, 'SELECT * FROM reused');
+      await started.promise;
+      await bridge.drop(ctx, 'reused');
+      mockInstance.query.mockResolvedValue({
+        tableName: 'reused',
+        columns: ['x'],
+        rows: [{ x: 2 }],
+        rowCount: 1,
+      });
+      await bridge.query(ctx, 'SELECT 2 AS x', { registerAs: 'reused' });
+      finish.resolve();
+      expect(await reading).toMatchObject({ result: { rows: [{ x: 1 }] }, coverageUnknown: true });
+    });
+
+    it('keeps a successful answer and propagates unknown source coverage', async () => {
+      const { mockCanvas, mockInstance } = makeMockCanvas();
+      const bridge = new CanvasBridge(mockCanvas as never);
+      const ctx = createMockContext();
+      mockInstance.query.mockResolvedValue({
+        tableName: 'saved',
+        columns: ['x'],
+        rows: [],
+        rowCount: 0,
+      });
+      expect(await bridge.query(ctx, 'FROM untracked', { registerAs: 'saved' })).toMatchObject({
+        coverageUnknown: true,
+      });
+      expect(await bridge.query(ctx, 'FROM saved')).toMatchObject({ coverageUnknown: true });
+      // Simulate a statement the canvas accepted but the separate parser can't read.
+      expect(await bridge.query(ctx, 'SELECT * FROM (')).toMatchObject({ coverageUnknown: true });
+    });
+
+    it('drops a saved table when its provenance cannot be committed', async () => {
+      const { mockCanvas, mockInstance } = makeMockCanvas();
+      const bridge = new CanvasBridge(mockCanvas as never);
+      const ctx = createMockContext();
+      mockInstance.query.mockResolvedValue({
+        tableName: 'saved',
+        columns: ['x'],
+        rows: [],
+        rowCount: 0,
+      });
+      const failure = new Error('write failed');
+      vi.spyOn(ctx.state, 'set').mockRejectedValueOnce(failure);
+      await expect(bridge.query(ctx, 'SELECT 1 AS x', { registerAs: 'saved' })).rejects.toBe(
+        failure,
+      );
+      expect(mockInstance.drop).toHaveBeenCalledWith('saved');
+    });
+
+    it('propagates cancellation during source lookup', async () => {
+      const { mockCanvas, mockInstance } = makeMockCanvas();
+      const bridge = new CanvasBridge(mockCanvas as never);
+      const controller = new AbortController();
+      const ctx = createMockContext({ signal: controller.signal });
+      mockInstance.query.mockResolvedValue({ columns: ['x'], rows: [], rowCount: 0 });
+      vi.spyOn(ctx.state, 'getMany').mockImplementationOnce(async () => {
+        controller.abort();
+        throw new Error('interrupted');
+      });
+      await expect(bridge.query(ctx, 'FROM input_table')).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+    });
+
     // Regression for #30: register_as chains must carry the sliding TTL too,
     // or a chained dataframe reverts to the canvas lifecycle.
     it('passes ttlMs alongside registerAs so the chained table slides', async () => {
@@ -576,12 +661,10 @@ describe('CanvasBridge', () => {
       });
     });
 
-    // Regression for #34: the framework throws below the bridge with a reason
-    // but no usable data.recovery, and the framework renders content[]'s
-    // `Recovery:` line from data.recovery.hint alone — so the contract's hint
-    // reaches the caller only if the bridge puts it on the wire.
+    // Direct bridge callers receive the declared recovery before the tool boundary.
     describe.each([
       ['missing_table', JsonRpcErrorCode.NotFound],
+      ['query_out_of_memory', JsonRpcErrorCode.DatabaseError],
       ['non_select_statement', JsonRpcErrorCode.ValidationError],
       ['invalid_sql', JsonRpcErrorCode.ValidationError],
       ['register_as_clash', JsonRpcErrorCode.ValidationError],
